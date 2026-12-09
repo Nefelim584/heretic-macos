@@ -475,6 +475,13 @@ class Model:
         # so the result is a PeftModel rather than a PeftMixedModel.
         self.model = cast(PeftModel, get_peft_model(self.model, self.peft_config))
 
+        # PEFT converts ``target_modules`` to a ``set`` internally. Because ``set``
+        # iteration order is randomized per process, ``save_pretrained`` would
+        # serialize ``adapter_config.json`` with a PYTHONHASHSEED-dependent order,
+        # breaking run-to-run reproducibility of adapter exports. Restore the
+        # deterministic sorted list.
+        self.peft_config.target_modules = target_modules
+
         # PEFT initializes A randomly from the global RNG. B is zero, so this doesn't
         # change the model, but zeroing A too keeps saved adapters reproducible.
         self._zero_lora_weights()
