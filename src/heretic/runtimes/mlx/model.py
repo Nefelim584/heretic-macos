@@ -22,14 +22,19 @@ runtime includes them only in ``skip_special_tokens=False`` decoding.
 
 from __future__ import annotations
 
+import json
+import shutil
+from pathlib import Path
 from typing import Any, cast
 
 import mlx.core as mx
 import numpy as np
 import torch
+from mlx.utils import tree_flatten
 from mlx_lm import load
 from mlx_lm.generate import batch_generate
 from mlx_lm.models.base import create_attention_mask
+from mlx_lm.tuner.lora import LoRALinear
 from torch import Tensor
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
@@ -39,6 +44,13 @@ from ...utils import (
     chat_template_supports_system_role,
     strftime_fixed_date,
 )
+
+# Component name -> attribute path inside a decoder layer. Mirrors the
+# component names the Torch runtime exposes to the built-in modifiers.
+COMPONENT_PATHS: dict[str, tuple[str, ...]] = {
+    "attn.o_proj": ("self_attn", "o_proj"),
+    "mlp.down_proj": ("mlp", "down_proj"),
+}
 
 
 class MlxModel:
@@ -75,6 +87,10 @@ class MlxModel:
             PreTrainedTokenizerBase,
             AutoTokenizer.from_pretrained(checkpoint, revision=revision),
         )
+
+        self.checkpoint = checkpoint
+        self.revision = revision
+        self._lora_rank: int | None = None
 
         self.batch_size = batch_size
         self.max_response_length = max_response_length
@@ -303,6 +319,162 @@ class MlxModel:
             ],
             dim=0,
         )
+
+    # --- modifier primitives (Abliteration; ARA adds I/O capture later) ----
+
+    def get_layers(self) -> list[Any]:
+        return list(self._inner_model().layers)
+
+    def _layer_module(self, layer: Any, path: tuple[str, ...]) -> Any | None:
+        module = layer
+        for attribute in path:
+            module = getattr(module, attribute, None)
+            if module is None:
+                return None
+        if hasattr(module, "weight") or isinstance(module, LoRALinear):
+            return module
+        return None
+
+    def get_layer_modules(self, layer_index: int) -> dict[str, list[Any]]:
+        layer = self.get_layers()[layer_index]
+        modules: dict[str, list[Any]] = {}
+        for component, path in COMPONENT_PATHS.items():
+            module = self._layer_module(layer, path)
+            if module is not None:
+                modules.setdefault(component, []).append(module)
+        return modules
+
+    def get_modifiable_components(self) -> list[str]:
+        # Scan all layers because hybrid models may expose different components
+        # on different layers (mirrors the Torch runtime).
+        components: set[str] = set()
+        for layer_index in range(len(self.get_layers())):
+            components.update(self.get_layer_modules(layer_index))
+        return sorted(components)
+
+    def _replace_module(
+        self, layer: Any, path: tuple[str, ...], replacement: Any
+    ) -> None:
+        parent = layer
+        for attribute in path[:-1]:
+            parent = getattr(parent, attribute)
+        setattr(parent, path[-1], replacement)
+
+    def apply_lora(self, lora_rank: int) -> None:
+        """Wrap the modifiable projections with zero-initialized LoRA adapters.
+
+        Scale is 1.0: the abliteration math writes the full effective delta
+        into the factors (the Torch runtime uses ``lora_alpha == rank``).
+        """
+        self._lora_rank = lora_rank
+        for layer in self.get_layers():
+            for path in COMPONENT_PATHS.values():
+                module = self._layer_module(layer, path)
+                if module is None or isinstance(module, LoRALinear):
+                    continue
+                self._replace_module(
+                    layer,
+                    path,
+                    LoRALinear.from_base(module, r=lora_rank, scale=1.0, dropout=0.0),
+                )
+
+    def set_lora_factors(
+        self,
+        layer_index: int,
+        component: str,
+        module_index: int,
+        lora_a: Any,
+        lora_b: Any,
+    ) -> None:
+        """Write low-rank factors directly into an adapter.
+
+        ``lora_a`` has shape ``(in_features, rank)`` and ``lora_b`` has shape
+        ``(rank, out_features)`` — the MLX orientation; the effective weight
+        delta is ``lora_a @ lora_b`` on the transposed weight. Factors are cast
+        to the base weight dtype.
+        """
+        module = self.get_layer_modules(layer_index)[component][module_index]
+        if not isinstance(module, LoRALinear):
+            raise TypeError("Call apply_lora() before writing factors.")
+        dtype = module.linear.weight.dtype
+        a = mx.array(np.asarray(lora_a, dtype=np.float32)).astype(dtype)
+        b = mx.array(np.asarray(lora_b, dtype=np.float32)).astype(dtype)
+        module.lora_a = a
+        module.lora_b = b
+
+    def reset_model(self) -> bool:
+        """Reload the checkpoint, discarding all adapter state."""
+        loaded = load(self.checkpoint, revision=self.revision)
+        self.model, self.tokenizer = loaded[0], loaded[1]
+        self._lora_rank = None
+        return False
+
+    def _fuse_lora(self) -> None:
+        for layer in self.get_layers():
+            for path in COMPONENT_PATHS.values():
+                module = self._layer_module(layer, path)
+                if isinstance(module, LoRALinear):
+                    self._replace_module(layer, path, module.fuse())
+
+    def save_adapter(self, directory: str) -> None:
+        """Save the adapter in the format ``mlx_lm.tuner.utils.load_adapters`` expects."""
+        if self._lora_rank is None:
+            raise RuntimeError("Call apply_lora() before saving an adapter.")
+        target = Path(directory)
+        target.mkdir(parents=True, exist_ok=True)
+
+        inner = self._inner_model()
+        config = {
+            "num_layers": len(inner.layers),
+            "fine_tune_type": "lora",
+            "lora_parameters": {
+                "rank": self._lora_rank,
+                "scale": 1.0,
+                "dropout": 0.0,
+                # Keys are module names relative to a decoder layer.
+                "keys": [".".join(path) for path in COMPONENT_PATHS.values()],
+            },
+        }
+        weights = {
+            name: weight
+            for name, weight in tree_flatten(inner.parameters())
+            if name.rsplit(".", 1)[-1] in {"lora_a", "lora_b"}
+        }
+        if not weights:
+            raise RuntimeError("No LoRA factors found; call apply_lora() first.")
+
+        mx.save_safetensors(
+            str(target / "adapters.safetensors"),
+            cast(dict[str, mx.array], dict(weights)),
+        )
+        (target / "adapter_config.json").write_text(json.dumps(config, indent=2) + "\n")
+
+    def save_merged(self, directory: str) -> None:
+        """Fuse the adapter into the weights and save a loadable MLX checkpoint.
+
+        Currently requires a local checkpoint directory (Hub export is handled
+        by the later export phase).
+        """
+        source = Path(self.checkpoint)
+        if not source.is_dir():
+            raise RuntimeError(
+                "save_merged currently requires a local checkpoint directory, "
+                f"got {self.checkpoint!r}."
+            )
+        target = Path(directory)
+        target.mkdir(parents=True, exist_ok=True)
+
+        self._fuse_lora()
+        self.model.save_weights(str(target / "model.safetensors"))
+
+        # Copy everything except the weight shards: config, tokenizer, chat
+        # template, etc.
+        for file in source.iterdir():
+            if not file.is_file():
+                continue
+            if file.name.startswith("model.safetensors") or file.name == "README.md":
+                continue
+            shutil.copy2(file, target / file.name)
 
     # --- tokenizer helpers (mirror the ModelRuntime surface) --------------
 

@@ -88,7 +88,7 @@ testpaths = ["tests"]
 # Suppress only the import-resolution diagnostics for those files; all other
 # checks stay enabled.
 [[tool.ty.overrides]]
-include = ["src/heretic/runtimes/mlx/**", "tests/test_mlx_runtime.py"]
+include = ["src/heretic/runtimes/mlx/**", "tests/mlx_fixtures.py", "tests/test_mlx_*.py"]
 
 [tool.ty.overrides.rules]
 unresolved-import = "ignore"
