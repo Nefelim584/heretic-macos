@@ -36,3 +36,7 @@ models*/
 *.log
 pipeline.json
 research-results/
+
+# Local working plans (kept out of the repository)
+/todo.md
+/backlog.md
