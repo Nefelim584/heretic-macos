@@ -100,8 +100,7 @@ jobs:
           PYTHONUNBUFFERED: "1"
         run: uv run pytest
 
-      - name: Run macOS end-to-end tests
-        # Hash files are alternatives, not requirements. Once the maintainer
-        # commits SHA256SUMS.macos for every e2e directory, run them here.
-        if: hashFiles('tests/*/SHA256SUMS.macos') != ''
-        run: uv run tests/run_tests.py 2>&1
+      # No end-to-end hash checks on hosted macOS runners: Metal is not
+      # exposed, so CPU-fallback output never matches hashes recorded on a
+      # real MPS machine (SHA256SUMS.macos). macOS end-to-end runs are a
+      # local maintainer check; see tests/README.md, section 3.
