@@ -5,7 +5,7 @@ import os
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import datetime, timezone
-from typing import Any, TypeAlias, cast
+from typing import Any, cast
 
 import torch
 from packaging.version import Version
@@ -39,6 +39,7 @@ from .backends import (
     resolve_max_memory,
 )
 from .config import QuantizationMethod, Settings
+from .runtime import ModelRuntime, ModifierRuntime, ModuleIO
 from .system import empty_cache
 from .utils import Prompt, batchify, format_exception, print
 
@@ -264,14 +265,7 @@ def chat_template_supports_system_role(tokenizer: PreTrainedTokenizerBase) -> bo
     return sentinel in rendered
 
 
-# The list contains one element per layer.
-# Each element maps from the component name to a (possibly sparse) mapping
-# from the module index to an (input, output) tuple containing the I/O
-# tensors of shape (prompt, component).
-ModuleIO: TypeAlias = list[dict[str, dict[int, tuple[Tensor, Tensor]]]]
-
-
-class Model:
+class Model(ModelRuntime, ModifierRuntime):
     backend: Backend
     model: PreTrainedModel | PeftModel
     residency: ResidencyReport
@@ -595,6 +589,60 @@ class Model:
             self.needs_reload = True
             return merged_model
 
+    def save_adapter(self, directory: str, max_shard_size: int | str) -> None:
+        # Guard against calling this method at the wrong time.
+        assert isinstance(self.model, PeftModel)
+
+        self.model.save_pretrained(directory, max_shard_size=max_shard_size)
+
+    def save_merged(self, directory: str, max_shard_size: int | str) -> None:
+        merged_model = self.get_merged_model()
+        merged_model.save_pretrained(directory, max_shard_size=max_shard_size)
+        del merged_model
+        empty_cache()
+        self.tokenizer.save_pretrained(directory)
+        if self.processor is not None:
+            self.processor.save_pretrained(directory)
+
+    def push_adapter(
+        self,
+        repo_id: str,
+        *,
+        private: bool,
+        max_shard_size: int | str,
+        token: str,
+    ) -> None:
+        # Guard against calling this method at the wrong time.
+        assert isinstance(self.model, PeftModel)
+
+        self.model.push_to_hub(
+            repo_id,
+            private=private,
+            max_shard_size=max_shard_size,
+            token=token,
+        )
+
+    def push_merged(
+        self,
+        repo_id: str,
+        *,
+        private: bool,
+        max_shard_size: int | str,
+        token: str,
+    ) -> None:
+        merged_model = self.get_merged_model()
+        merged_model.push_to_hub(
+            repo_id,  # ty: ignore[invalid-argument-type]
+            private=private,
+            max_shard_size=max_shard_size,
+            token=token,
+        )
+        del merged_model
+        empty_cache()
+        self.tokenizer.push_to_hub(repo_id, private=private, token=token)
+        if self.processor is not None:
+            self.processor.push_to_hub(repo_id, private=private, token=token)
+
     def reset_model(self) -> bool:
         """
         Resets the model to a clean state for the next trial or evaluation.
@@ -657,7 +705,7 @@ class Model:
 
         return False
 
-    def get_layers(self) -> ModuleList:
+    def get_layers(self) -> ModuleList:  # ty: ignore[invalid-method-override]
         model = self.model
 
         # Unwrap PeftModel (always true after _apply_lora)
@@ -1215,3 +1263,18 @@ class Model:
                 skip_special_tokens=True,
             ),
         )
+
+    def apply_chat_template(self, chat: list[dict[str, str]]) -> str:
+        # This cast is valid because str is the return type
+        # for a single chat operation with tokenize=False.
+        return cast(
+            str,
+            self.tokenizer.apply_chat_template(
+                chat,
+                add_generation_prompt=True,
+                tokenize=False,
+            ),
+        )
+
+    def count_tokens(self, text: str) -> int:
+        return len(self.tokenizer.encode(text))

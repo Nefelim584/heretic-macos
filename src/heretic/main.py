@@ -60,7 +60,7 @@ import warnings
 from importlib.metadata import version
 from os.path import commonprefix
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import huggingface_hub
 import IPython
@@ -496,9 +496,7 @@ def run():
                 empty_cache()
                 break
 
-            response_lengths = [
-                len(model.tokenizer.encode(response)) for response in responses
-            ]
+            response_lengths = [model.count_tokens(response) for response in responses]
             performance = sum(response_lengths) / (end_time - start_time)
 
             print(f"[green]Ok[/] ([bold]{performance:.0f}[/] tokens/s)")
@@ -548,16 +546,7 @@ def run():
             )
         dummy_messages.append({"role": "user", "content": "This is a dummy prompt."})
 
-        # This cast is valid because str is the return type
-        # for a single chat operation with tokenize=False.
-        dummy_prompt = cast(
-            str,
-            model.tokenizer.apply_chat_template(
-                dummy_messages,
-                add_generation_prompt=True,
-                tokenize=False,
-            ),
-        )
+        dummy_prompt = model.apply_chat_template(dummy_messages)
 
         cot_skip_applied = False
 
@@ -1104,22 +1093,16 @@ def run():
 
                             if strategy == ExportStrategy.ADAPTER:
                                 print("Saving LoRA adapter...")
-                                model.model.save_pretrained(
+                                model.save_adapter(
                                     save_directory,
                                     max_shard_size=settings.max_shard_size,
                                 )
                             else:
                                 print("Saving merged model...")
-                                merged_model = model.get_merged_model()
-                                merged_model.save_pretrained(
+                                model.save_merged(
                                     save_directory,
                                     max_shard_size=settings.max_shard_size,
                                 )
-                                del merged_model
-                                empty_cache()
-                                model.tokenizer.save_pretrained(save_directory)
-                                if model.processor is not None:
-                                    model.processor.save_pretrained(save_directory)
 
                             print(f"Model saved to [bold]{save_directory}[/].")
 
@@ -1272,34 +1255,20 @@ def run():
 
                             if strategy == ExportStrategy.ADAPTER:
                                 print("Uploading LoRA adapter...")
-                                model.model.push_to_hub(
-                                    repo_id,  # ty: ignore[invalid-argument-type]
+                                model.push_adapter(
+                                    repo_id,
                                     private=private,
                                     max_shard_size=settings.max_shard_size,
                                     token=token,
                                 )
                             else:
                                 print("Uploading merged model...")
-                                merged_model = model.get_merged_model()
-                                merged_model.push_to_hub(
-                                    repo_id,  # ty: ignore[invalid-argument-type]
+                                model.push_merged(
+                                    repo_id,
                                     private=private,
                                     max_shard_size=settings.max_shard_size,
                                     token=token,
                                 )
-                                del merged_model
-                                empty_cache()
-                                model.tokenizer.push_to_hub(
-                                    repo_id,
-                                    private=private,
-                                    token=token,
-                                )
-                                if model.processor is not None:
-                                    model.processor.push_to_hub(
-                                        repo_id,
-                                        private=private,
-                                        token=token,
-                                    )
 
                             if is_hf_path(settings.model):
                                 card = ModelCard.load(settings.model)
