@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from importlib.metadata import version
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import huggingface_hub
 import tomli_w
@@ -41,6 +41,8 @@ from .system import (
 )
 
 if TYPE_CHECKING:
+    from transformers import PreTrainedTokenizerBase
+
     from .modifier import Modifier
 
 
@@ -48,6 +50,37 @@ T = TypeVar("T")
 
 
 print = Console(highlight=False).print
+
+
+def strftime_fixed_date(format: str) -> str:
+    # Some chat templates (e.g. gpt-oss) insert the current date into the prompt,
+    # which makes the residuals, and therefore the modified model, depend on the day
+    # Heretic is run. Rendering templates with a fixed date keeps results reproducible.
+    return datetime(2026, 1, 1, tzinfo=timezone.utc).strftime(format)
+
+
+def chat_template_supports_system_role(tokenizer: PreTrainedTokenizerBase) -> bool:
+    # Some chat templates (e.g. Gemma 2 and its fine-tunes) reject the system role
+    # outright, raising when one is present; others silently drop it. The only
+    # reliable way to tell is to render a probe chat and check whether a sentinel
+    # system message survives into the output. This is also how llama.cpp's template
+    # engine (minja) detects system-role support.
+    sentinel = "HERETIC_SYSTEM_ROLE_PROBE"
+    try:
+        rendered = cast(
+            str,
+            tokenizer.apply_chat_template(
+                [
+                    {"role": "system", "content": sentinel},
+                    {"role": "user", "content": "Hi"},
+                ],
+                add_generation_prompt=True,
+                tokenize=False,
+            ),
+        )
+    except Exception:
+        return False
+    return sentinel in rendered
 
 
 def deep_merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
