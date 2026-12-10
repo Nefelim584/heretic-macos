@@ -83,6 +83,16 @@ exclude-newer = "7 days"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
+# The MLX runtime is optional: mlx and mlx-lm are installed only through the
+# [mlx] extra on Apple Silicon, so CI runners cannot resolve their imports.
+# Suppress only the import-resolution diagnostics for those files; all other
+# checks stay enabled.
+[[tool.ty.overrides]]
+include = ["src/heretic/runtimes/mlx/**", "tests/test_mlx_runtime.py"]
+
+[tool.ty.overrides.rules]
+unresolved-import = "ignore"
+
 [tool.uv.sources]
 torch = { index = "pytorch" }
 torchvision = { index = "pytorch" }
