@@ -4,7 +4,7 @@ This repository is a fork of [Heretic](https://github.com/p-e-w/heretic)
 by Philipp Emanuel Weidmann, the public upstream version of this project.
 The upstream repository has been archived
 (see [issue #601](https://github.com/p-e-w/heretic/issues/601)); this fork continues
-development, with a focus on local macOS/Metal (MPS) support and a backend
+development, with a focus on local macOS/Metal (MLX and PyTorch/MPS) support and a backend
 abstraction layer.
 
 > [!NOTE]
@@ -42,7 +42,8 @@ All in an afternoon, on your gaming PC.
 [^1]: Heretic supports on-the-fly 4-bit model quantization with bitsandbytes,
 which can reduce the amount of VRAM required to process a model to the same amount
 that is used to run a typical quantized version of it, at a slight accuracy cost.
-Set the `quantization` option to `bnb_4bit` to enable this.
+Set `runtime = "torch"` and `quantization = "bnb_4bit"` to enable this.
+MLX uses the quantization already stored in the checkpoint.
 
 Heretic is a unique tool that lets you do what only corporations with access
 to massive computing power usually do: *Modify,* rather than merely run,
@@ -58,7 +59,7 @@ Heretic can, depending on the configuration:
 * Reduce sycophancy ([`config.nosyco.toml`](/config.nosyco.toml))
 * Alter emotional alignment ([`config.emotions.toml`](/config.emotions.toml))
 * Shorten response length ([`config.terse.toml`](/config.terse.toml))
-* Run locally on Apple Silicon/Metal ([`config.macos.toml`](/config.macos.toml), opt-in MLX: [`config.mlx.toml`](/config.mlx.toml))
+* Run locally on Apple Silicon/Metal ([MLX](/config.mlx.toml) or [PyTorch/MPS](/config.macos.toml))
 
 and many, many other things.
 
@@ -123,17 +124,27 @@ After Heretic has finished processing a model, you are given the choice to
 save the model, upload it to Hugging Face, chat with it to test how well it works,
 run standard benchmarks on it, or any combination of those actions.
 
-### macOS (Apple Silicon, Metal/MPS)
+### macOS (Apple Silicon, Metal)
 
-Heretic runs locally on Apple Silicon through PyTorch's Metal/MPS backend by
-default. Start from [`config.macos.toml`](/config.macos.toml) and see
-[`docs/macos.md`](/docs/macos.md) for troubleshooting.
+**MLX is the default on Apple Silicon with arm64 Python 3.11+.** A standard
+install includes MLX on this platform. Other platforms and Python 3.10 use
+Torch. MLX requires Metal and an MLX-compatible checkpoint. For 4-bit models,
+use a pre-quantized checkpoint with `quantization = "none"`. Heretic does
+not convert weights or fall back to Torch automatically.
+See [`config.mlx.toml`](/config.mlx.toml) and the [MLX guide](/docs/mlx.md).
 
-An opt-in MLX runtime (`runtime = "mlx"`) is also available via the `[mlx]`
-extra for explicit MLX-compatible (especially 4-bit) checkpoints — see
-[`config.mlx.toml`](/config.mlx.toml) and [`docs/mlx.md`](/docs/mlx.md).
+```sh
+heretic ./models/qwen3-4b-mlx-4bit
+```
 
-Requirements:
+#### PyTorch/MPS alternative
+
+Use `heretic --runtime torch MODEL` for Transformers, bitsandbytes or
+lm-eval. For existing MPS configs, add `runtime = "torch"` as in
+[`config.macos.toml`](/config.macos.toml). See the [MPS guide](/docs/macos.md)
+for troubleshooting.
+
+PyTorch/MPS requirements:
 
 * Apple Silicon Mac with an arm64 Python installation. Intel Macs are not
   supported for GPU acceleration, and the current bitsandbytes macOS wheel is
@@ -163,7 +174,7 @@ copy/cast; Heretic forces Transformers' synchronous weight loader
 For models that hit unsupported Metal operations, an opt-in fallback can help:
 
 ```sh
-PYTORCH_ENABLE_MPS_FALLBACK=1 heretic Qwen/Qwen3-4B-Instruct-2507
+PYTORCH_ENABLE_MPS_FALLBACK=1 heretic --runtime torch Qwen/Qwen3-4B-Instruct-2507
 ```
 
 Those operations run on CPU and may be much slower. Merging a 4-bit model

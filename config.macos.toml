@@ -9,6 +9,9 @@
 #   * PyTorch 2.6+ with MPS support (the standard macOS wheel includes it)
 #   * bitsandbytes 0.50+ for 4-bit quantization
 #
+# This preset uses PyTorch/MPS and bitsandbytes rather than MLX.
+runtime = "torch"
+
 # Start with 4-bit quantization on 16 GB machines. Full bf16 also works, but a
 # 4B model is ~8.7 GiB of weights and is tight on 16 GB. PyTorch < 2.15 needs
 # synchronous weight loading on MPS to avoid a concurrent copy/cast segfault;

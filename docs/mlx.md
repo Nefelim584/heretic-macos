@@ -1,8 +1,10 @@
 # Running Heretic with the MLX Runtime (Apple Silicon)
 
-Heretic defaults to `runtime = "torch"` (PyTorch / Transformers / PEFT). An
-opt-in MLX runtime (`runtime = "mlx"`) is available on Apple Silicon for
-running Abliteration and ARA directly on MLX checkpoints.
+New runs default to `runtime = "mlx"` on Apple Silicon with arm64 Python
+3.11+ and `runtime = "torch"` elsewhere. To keep using PyTorch/MPS, set
+`runtime = "torch"` in your config, set `HERETIC_RUNTIME=torch`, or pass
+`--runtime torch`. This is required for `bnb_4bit` and lm-eval. See the
+[PyTorch/MPS guide](macos.md).
 
 There is no `runtime = "auto"`, no implicit model substitution, no on-the-fly
 conversion from arbitrary Hugging Face weights, and no automatic fallback to
@@ -14,25 +16,23 @@ Torch on error.
 - Python 3.11 or newer (`mlx-lm` requires Python `>=3.11`).
 - Working Metal GPU (`mlx.core.metal.is_available() == True`). Virtualized or
   hosted macOS VMs without Metal are rejected before model loading.
-- Optional `[mlx]` extra installed (`mlx>=0.32.2`, `mlx-lm>=0.32.2`).
+- `mlx>=0.32.2` and `mlx-lm>=0.32.2`, included in the standard installation.
 
 ## Installation
 
-Install the optional `[mlx]` extra on Apple Silicon (Python 3.11+):
+From the repository root:
 
 ```sh
-uv sync --extra mlx
+uv sync
 ```
 
 Or with pip from source:
 
 ```sh
-pip install "heretic-llm[mlx] @ git+https://github.com/Nefelim584/heretic-macos.git"
+pip install "git+https://github.com/Nefelim584/heretic-macos.git"
 ```
 
-The `[mlx]` extra is environment-marked for `darwin` + `arm64` + Python `>=3.11`,
-so `--all-extras` on Linux, Intel macOS, or Python 3.10 keeps installing only
-the Torch stack.
+The installer skips MLX on Linux, Intel Macs and Python 3.10.
 
 ## Commands
 
@@ -55,10 +55,12 @@ MLX was slower than PyTorch MPS bf16.
 
 ### 2. Run Heretic with `runtime = "mlx"`
 
-Start from [`config.mlx.toml`](../config.mlx.toml) or pass `--runtime mlx`:
+No runtime flag is needed. If you have an older `config.toml` that pins
+Torch, remove its `runtime` line and use `quantization = "none"`, or start
+from [`config.mlx.toml`](../config.mlx.toml).
 
 ```sh
-HERETIC_CONFIG_FILE=config.mlx.toml heretic ./models/qwen3-4b-mlx-4bit
+heretic ./models/qwen3-4b-mlx-4bit
 ```
 
 Or pin a Hugging Face MLX repository and commit directly:
@@ -180,9 +182,9 @@ When generating `reproduce/reproduce.json` (schema version `"4"`):
   mismatches are `HIGH` severity).
 - `checkpoint` records the pinned `revision`, `dtype`, and any `quantization`
   or `conversion` metadata present on the loaded checkpoint.
-- Older Torch version-4 manifests without `runtime` or `checkpoint` fields
-  default to `runtime = "torch"` and stay fully compatible (installing `[mlx]`
-  locally does not cause spurious mismatches when reproducing a Torch manifest).
+- Resuming a study or reproducing a run uses its saved runtime. Older studies
+  and version-4 manifests without `runtime` use Torch even on Apple Silicon.
+  MLX packages are excluded from Torch environment comparisons.
 
 ## End-to-End Verification
 
@@ -200,11 +202,11 @@ artifacts matching `SHA256SUMS.mlx`. See [`tests/README.md`](../tests/README.md)
 
 ## 4-bit performance on Apple Silicon
 
-**Keep MLX as an opt-in runtime.** On this one-trial Qwen3.5-4B workload,
+On this one-trial Qwen3.5-4B workload,
 loading through adapter export was **2.70× faster** than Torch/MPS NF4,
 above the 1.5× target. Peak process memory was **25.7% higher**. This is a
 comparison of two practical 4-bit workflows, not of identical quantizers or
-of equal output quality. Torch remains the default.
+of equal output quality.
 
 ### Results (2026-12-22)
 
@@ -291,7 +293,7 @@ establish effectiveness.
 ### Reproduce the comparison
 
 Use the pinned local HF snapshot and the cached dataset revisions above.
-After installing the MLX extra, run from the project root. Choose a new
+After `uv sync`, run from the project root. Choose a new
 destination for the converted checkpoint. The benchmark uses temporary
 study and adapter directories.
 

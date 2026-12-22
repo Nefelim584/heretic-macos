@@ -265,14 +265,15 @@ def get_package_version(name: str) -> str:
 def get_requirements_dict(include_mlx: bool = False) -> dict[str, str]:
     """Recursively finds all direct and transitive dependencies of heretic-llm and core libraries."""
 
-    # We start with heretic-llm and the core compute libraries.
-    # PyTorch is not listed as a dependency in the heretic-llm package
-    # because installation is hardware-specific and must be done manually.
     packages_to_check = ["heretic-llm", "torch", "torchaudio", "torchvision"]
+    mlx_packages = ("mlx", "mlx-metal", "mlx-lm")
+    visited: set[str] = set()
     if include_mlx:
-        packages_to_check.extend(["mlx", "mlx-metal", "mlx-lm"])
-
-    visited = set()
+        packages_to_check.extend(mlx_packages)
+    else:
+        # MLX is installed on Apple Silicon but is not part of a Torch run.
+        # Skip its dependency tree, not just its entries in requirements.txt.
+        visited.update(mlx_packages)
     required_packages = set()
 
     while packages_to_check:

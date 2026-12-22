@@ -49,6 +49,8 @@ for test_directory in script_directory.iterdir():
                     "--directory",
                     test_directory,
                     "heretic",
+                    "--runtime",
+                    "torch",
                 ],
                 check=True,
             )

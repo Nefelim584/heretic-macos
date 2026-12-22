@@ -11,6 +11,7 @@ import json
 import sys
 import types
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -87,13 +88,34 @@ def _make_trial() -> optuna.trial.FrozenTrial:
     )
 
 
-def test_runtime_defaults_to_torch_and_rejects_auto() -> None:
-    default_settings = InitOnlySettings(model="dummy")
-    assert default_settings.runtime == RuntimeKind.TORCH
+@pytest.mark.parametrize(
+    ("args", "model", "runtime"),
+    [
+        (["--runtime", "torch"], "configured", RuntimeKind.TORCH),
+        (["local", "--runtime", "torch"], "local", RuntimeKind.TORCH),
+        (["--runtime", "mlx", "local"], "local", RuntimeKind.MLX),
+        (["--model", "named", "--runtime", "mlx"], "named", RuntimeKind.MLX),
+    ],
+)
+def test_cli_runtime_override_keeps_the_requested_checkpoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    args: list[str],
+    model: str,
+    runtime: RuntimeKind,
+) -> None:
+    config = tmp_path / "config.toml"
+    config.write_text('model = "configured"\nruntime = "torch"\n')
+    monkeypatch.setenv("HERETIC_CONFIG_FILE", str(config))
+    monkeypatch.delenv("HERETIC_MODEL", raising=False)
+    monkeypatch.setenv("HERETIC_RUNTIME", "mlx")
+    monkeypatch.setattr(sys, "argv", ["heretic", *args])
+    settings = Settings()
+    assert settings.model == model
+    assert settings.runtime == runtime
 
-    mlx_settings = InitOnlySettings(model="dummy", runtime=RuntimeKind.MLX)
-    assert mlx_settings.runtime == RuntimeKind.MLX
 
+def test_runtime_rejects_auto() -> None:
     with pytest.raises(ValidationError):
         InitOnlySettings(model="dummy", runtime="auto")  # type: ignore[arg-type]
 
@@ -229,7 +251,7 @@ def test_mlx_preflight_checks_missing_deps_and_metal_availability() -> None:
         patch("heretic.runtimes.sys.platform", "darwin"),
         patch("heretic.runtimes.platform.machine", return_value="arm64"),
         patch("heretic.runtimes.importlib.import_module", side_effect=missing_mlx),
-        pytest.raises(RuntimeError, match=r"\[mlx\]"),
+        pytest.raises(RuntimeError, match="mlx, mlx-lm"),
     ):
         validate_mlx_preflight(settings)
 
@@ -321,7 +343,13 @@ def test_reproduce_manifest_records_mlx_metadata_and_keeps_old_torch_compatible(
     )
     assert torch_manifest["environment"]["runtime"] == "torch"
     assert "mlx_version" not in torch_manifest["environment"]
-    assert "mlx" not in torch_manifest["environment"]["requirements"]
+    assert {"mlx", "mlx-metal", "mlx-lm"}.isdisjoint(
+        torch_manifest["environment"]["requirements"]
+    )
+    restored_mlx = Settings.model_validate_init_only(
+        manifest["settings"], torch_settings
+    )
+    assert restored_mlx.runtime == RuntimeKind.MLX
 
     # 3. Legacy Torch v4 manifest (no `runtime`, no `checkpoint`) stays 100% compatible.
     legacy_torch_manifest = {
@@ -351,7 +379,7 @@ def test_reproduce_manifest_records_mlx_metadata_and_keeps_old_torch_compatible(
     with patch.object(sys, "argv", ["heretic"]):
         restored = Settings.model_validate_init_only(
             legacy_torch_manifest["settings"],
-            InitOnlySettings(model="dummy"),
+            mlx_settings,
         )
     assert restored.runtime == RuntimeKind.TORCH
 

@@ -118,6 +118,8 @@ def main() -> int:
                 "--directory",
                 str(test_directory),
                 "heretic",
+                "--runtime",
+                "torch",
             ],
             check=True,
             env=env,

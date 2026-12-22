@@ -1128,6 +1128,8 @@ dependencies = [
     { name = "ipython" },
     { name = "langdetect" },
     { name = "lm-eval", extra = ["hf"] },
+    { name = "mlx", marker = "python_full_version >= '3.11' and platform_machine == 'arm64' and sys_platform == 'darwin'" },
+    { name = "mlx-lm", marker = "python_full_version >= '3.11' and platform_machine == 'arm64' and sys_platform == 'darwin'" },
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.11.*'" },
     { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
@@ -1149,12 +1151,6 @@ dependencies = [
     { name = "transformers", extra = ["kernels"] },
 ]
 
-[package.optional-dependencies]
-mlx = [
-    { name = "mlx", marker = "python_full_version >= '3.11' and platform_machine == 'arm64' and sys_platform == 'darwin'" },
-    { name = "mlx-lm", marker = "python_full_version >= '3.11' and platform_machine == 'arm64' and sys_platform == 'darwin'" },
-]
-
 [package.dev-dependencies]
 dev = [
     { name = "pytest" },
@@ -1172,8 +1168,8 @@ requires-dist = [
     { name = "ipython", specifier = "~=8.39" },
     { name = "langdetect", specifier = "~=1.0" },
     { name = "lm-eval", extras = ["hf"], specifier = "~=0.4" },
-    { name = "mlx", marker = "python_full_version >= '3.11' and platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'mlx'", specifier = ">=0.32.2" },
-    { name = "mlx-lm", marker = "python_full_version >= '3.11' and platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'mlx'", specifier = ">=0.32.2" },
+    { name = "mlx", marker = "python_full_version >= '3.11' and platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = ">=0.32.2" },
+    { name = "mlx-lm", marker = "python_full_version >= '3.11' and platform_machine == 'arm64' and sys_platform == 'darwin'", specifier = ">=0.32.2" },
     { name = "numpy", specifier = "~=2.2" },
     { name = "optuna", specifier = "~=5.0" },
     { name = "peft", specifier = "~=0.21" },
@@ -1188,7 +1184,6 @@ requires-dist = [
     { name = "tqdm", specifier = "~=4.70" },
     { name = "transformers", extras = ["kernels"], specifier = "~=5.18" },
 ]
-provides-extras = ["mlx"]
 
 [package.metadata.requires-dev]
 dev = [

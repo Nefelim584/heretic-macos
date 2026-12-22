@@ -227,20 +227,6 @@ def run():
     )
     print()
 
-    if (
-        # There is at least one argument (argv[0] is the program name).
-        len(sys.argv) > 1
-        # Heretic is being invoked in standard (model processing) mode.
-        and "--collect-reproducibles" not in sys.argv
-        and "--reproduce" not in sys.argv
-        # No model has been explicitly provided.
-        and "--model" not in sys.argv
-        # The last argument is a parameter value rather than a flag (such as "--help").
-        and not sys.argv[-1].startswith("-")
-    ):
-        # Assume the last argument is the model.
-        sys.argv.insert(-1, "--model")
-
     # Work around the "model" argument being required
     # when Heretic is invoked in a non-processing mode.
     if (
@@ -301,9 +287,6 @@ def run():
     # Seeds CPU/CUDA and the Python/NumPy RNGs. Backend-local seeding is applied
     # only around randomized operations that require it (see Backend.seed).
     transformers.set_seed(settings.seed)
-
-    if settings.runtime == RuntimeKind.TORCH:
-        print(get_accelerator_info())
 
     if settings.print_debug_information:
         print()
@@ -472,6 +455,7 @@ def run():
             )
             print(f"  * [bold]{component}[/]: {total} modules total")
     else:
+        print(get_accelerator_info())
         model = Model(settings)
 
     print()

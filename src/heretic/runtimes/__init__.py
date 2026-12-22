@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 
-"""Alternative model runtimes and preflight checks.
+"""Model runtimes and preflight checks.
 
 Each runtime implements the contracts in ``heretic.runtime`` on a different
-inference stack. ``mlx`` is opt-in; the Torch/Transformers/PEFT runtime lives
-in ``heretic.model`` and remains the default.
+inference stack. The Torch/Transformers/PEFT runtime lives in ``heretic.model``.
 
-This module deliberately avoids top-level imports of optional runtime packages
+This module deliberately avoids top-level imports of platform-specific packages
 (such as ``mlx`` or ``mlx_lm``) so preflight validation always produces clear,
 actionable errors on platforms without those packages.
 """
@@ -99,10 +98,9 @@ def validate_mlx_preflight(settings: Settings) -> dict[str, Any]:
     if missing:
         missing_str = ", ".join(missing)
         raise RuntimeError(
-            f'runtime = "mlx" requires optional package(s) not installed: {missing_str}. '
-            "Install the [mlx] extra on Apple Silicon (Python 3.11+), e.g. "
-            '`uv sync --extra mlx` or `pip install "heretic-llm[mlx]"`. '
-            "Heretic does not fall back to Torch automatically."
+            f'runtime = "mlx" could not import: {missing_str}. '
+            "Run `uv sync` with arm64 Python 3.11+ on Apple Silicon, "
+            'or select runtime = "torch".'
         )
 
     assert mx is not None

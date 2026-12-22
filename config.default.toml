@@ -1,9 +1,10 @@
 # Rename this file to config.toml, place it in the working directory
 # that you run Heretic from, and edit the configuration to your liking.
 
-# Execution runtime: "torch" (default, PyTorch/Transformers/PEFT) or
-# "mlx" (opt-in Apple Silicon MLX runtime; see config.mlx.toml and docs/mlx.md).
-runtime = "torch"
+# Leave runtime unset for the platform default: "mlx" on Apple Silicon with
+# Python 3.11+, "torch" elsewhere. Set explicitly to override the default.
+# MLX requires a compatible checkpoint and Metal access (see docs/mlx.md).
+# runtime = "mlx"
 
 # List of PyTorch dtypes to try when loading model tensors.
 # If loading with a dtype fails, the next dtype in the list will be tried.
@@ -25,7 +26,8 @@ dtypes = [
 
 # Quantization method to use when loading the model. Options:
 # "none" (no quantization),
-# "bnb_4bit" (4-bit quantization using bitsandbytes).
+# "bnb_4bit" (Torch only, 4-bit quantization using bitsandbytes).
+# MLX uses the checkpoint's own quantization; keep "none" even for 4-bit.
 #
 # On macOS/MPS, bnb_4bit requires bitsandbytes 0.50+ and uses Metal kernels on
 # macOS 26+; older macOS versions use bitsandbytes' PyTorch fallback.

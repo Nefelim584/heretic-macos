@@ -6,8 +6,8 @@
 Explicit checkpoint loading, batched greedy generation with chat templates and
 response prefixes, and prefill-based raw-logit / residual-stream capture.
 
-The MLX runtime is opt-in and requires the ``mlx`` and ``mlx-lm`` packages
-(the ``[mlx]`` extra). It loads exactly the checkpoint it is given — a local
+The MLX runtime requires the ``mlx`` and ``mlx-lm`` packages.
+It loads exactly the checkpoint it is given — a local
 directory or a Hugging Face repository with a pinned revision — and never
 converts, substitutes, or searches for a different model.
 

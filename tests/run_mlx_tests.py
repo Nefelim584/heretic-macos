@@ -7,7 +7,7 @@ Scenarios live under ``tests/mlx_e2e/*/config.toml`` — deliberately outside
 ``tests/*/config.toml`` so the Torch runner (``tests/run_tests.py``) and the
 ``.macos`` hash-completeness checks never pick them up or mix runtime baselines.
 
-Run on an Apple Silicon Mac with the ``[mlx]`` extra and Metal GPU available:
+Run on an Apple Silicon Mac with Python 3.11+ and Metal GPU available:
 
     uv run tests/run_mlx_tests.py
 
@@ -71,8 +71,8 @@ def check_mlx_metal_available() -> str | None:
         import mlx_lm  # noqa: F401
     except ImportError as error:
         return (
-            f"MLX GPU e2e tests require the [mlx] extra (mlx and mlx-lm): {error}. "
-            "Install with `uv sync --extra mlx`."
+            f"MLX GPU e2e tests require mlx and mlx-lm: {error}. "
+            "Run `uv sync` with arm64 Python 3.11+."
         )
     if not mx.metal.is_available():
         return (

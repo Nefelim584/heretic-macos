@@ -7,11 +7,11 @@
 # Requirements:
 #   * Apple Silicon Mac (arm64 Python 3.11+)
 #   * Metal GPU access (virtualized macOS VMs without Metal are not supported)
-#   * Optional [mlx] extra installed: `uv sync --extra mlx`
+#   * Standard installation (`uv sync`) includes MLX on this platform.
 #
 # Important:
-#   * Heretic NEVER selects MLX automatically, NEVER converts a Hugging Face
-#     checkpoint on the fly, and NEVER falls back to Torch on error.
+#   * MLX is the default on Apple Silicon with Python 3.11+. Heretic never
+#     converts a checkpoint on the fly or falls back to Torch on error.
 #   * Pass a pre-converted 4-bit MLX checkpoint (for example an mlx-community
 #     4-bit repo, or convert explicitly with mlx-lm):
 #       mlx_lm.convert --hf-path <repo> --mlx-path <local_dir> -q --q-bits 4 --q-group-size 64

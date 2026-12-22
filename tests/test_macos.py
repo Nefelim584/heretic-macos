@@ -35,6 +35,7 @@ def test_macos_config_parses_and_has_mps_defaults() -> None:
     with (REPO_ROOT / "config.macos.toml").open("rb") as file:
         config = tomllib.load(file)
 
+    assert config["runtime"] == "torch"
     assert config["quantization"] == "bnb_4bit"
     assert config["device_map"] == "auto"
     assert config["offload_outputs_to_cpu"] is True

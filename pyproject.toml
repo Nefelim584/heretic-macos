@@ -33,6 +33,9 @@ dependencies = [
     "ipython~=8.39",
     "langdetect~=1.0",
     "lm-eval[hf]~=0.4",
+    # The default runtime on Apple Silicon; mlx-lm requires Python 3.11+.
+    "mlx>=0.32.2; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.11'",
+    "mlx-lm>=0.32.2; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.11'",
     "numpy~=2.2",
     "optuna~=5.0",
     "peft~=0.21",
@@ -46,15 +49,6 @@ dependencies = [
     "torchvision",  # version deliberately unspecified
     "tqdm~=4.70",
     "transformers[kernels]~=5.18",
-]
-
-[project.optional-dependencies]
-# Apple Silicon only (Python 3.11+ because mlx-lm requires >=3.11).
-# Environment markers keep `uv sync --all-extras` safe on Linux CI and
-# unsupported Python versions / architectures without pulling MLX.
-mlx = [
-    "mlx>=0.32.2; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.11'",
-    "mlx-lm>=0.32.2; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.11'",
 ]
 
 [dependency-groups]
@@ -92,8 +86,8 @@ exclude-newer = "7 days"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
-# The MLX runtime is optional: mlx and mlx-lm are installed only through the
-# [mlx] extra on Apple Silicon, so CI runners cannot resolve their imports.
+# MLX packages are installed only on Apple Silicon with Python 3.11+,
+# so Linux CI cannot resolve their imports.
 # Suppress only the import-resolution diagnostics for those files; all other
 # checks stay enabled.
 [[tool.ty.overrides]]

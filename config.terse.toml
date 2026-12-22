@@ -1,6 +1,8 @@
 # Rename this file to config.toml, place it in the working directory
 # that you run Heretic from, and edit the configuration to your liking.
 
+runtime = "torch"  # BenchmarkScore requires lm-eval.
+
 scorers = [
     { plugin = "heretic.scorers.response_length.ResponseLength", optimization = "minimize" },
     # We cannot use KL divergence because there is no set of prompts for which

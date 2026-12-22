@@ -185,7 +185,7 @@ checks never discover them or mix Torch and MLX baselines.
 Prerequisites:
 
 - Apple Silicon Mac (`arm64` Python 3.11+).
-- Optional `[mlx]` extra installed (`uv sync --extra mlx`).
+- Standard installation (`uv sync` installs MLX on this platform).
 - Working Metal GPU (`mlx.core.metal.is_available() == True`). Hosted macOS
   runners without Metal do not run this suite.
 

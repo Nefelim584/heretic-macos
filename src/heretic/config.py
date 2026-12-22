@@ -2,6 +2,9 @@
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 
 import os
+import platform
+import sys
+from argparse import SUPPRESS, ArgumentParser
 from enum import Enum
 from typing import Any, Literal, TypeAlias
 
@@ -214,13 +217,18 @@ class Settings(BaseSettings):
     )
 
     runtime: RuntimeKind = Field(
-        default=RuntimeKind.TORCH,
+        # Match the MLX dependency markers without importing either inference stack.
+        default=(
+            RuntimeKind.MLX
+            if sys.platform == "darwin"
+            and platform.machine() == "arm64"
+            and sys.version_info >= (3, 11)
+            else RuntimeKind.TORCH
+        ),
         description=(
-            "Execution runtime for loading and modifying the model. Options: "
-            '"torch" (default, PyTorch/Transformers/PEFT), '
-            '"mlx" (opt-in Apple Silicon MLX runtime; requires the [mlx] extra '
-            "and an explicit MLX-compatible checkpoint, with no auto-selection, "
-            "implicit conversion, or fallback to Torch)."
+            "Execution runtime. Defaults to mlx on Apple Silicon with Python 3.11+ "
+            "and torch elsewhere. MLX requires Metal and a compatible checkpoint; "
+            "there is no automatic conversion or fallback to Torch."
         ),
     )
 
@@ -277,7 +285,8 @@ class Settings(BaseSettings):
         description=(
             "Quantization method to use when loading the model. Options: "
             '"none" (no quantization), '
-            '"bnb_4bit" (4-bit quantization using bitsandbytes).'
+            '"bnb_4bit" (Torch only, using bitsandbytes). '
+            'Use "none" for MLX, including pre-quantized checkpoints.'
         ),
     )
 
@@ -615,14 +624,15 @@ class Settings(BaseSettings):
         dotenv_settings: PydanticBaseSettingsSource,
         file_secret_settings: PydanticBaseSettingsSource,
     ) -> tuple[PydanticBaseSettingsSource, ...]:
+        cli = CliSettingsSource[ArgumentParser](
+            settings_cls, cli_implicit_flags=True, cli_kebab_case=True
+        )
+        # Let the parser distinguish a positional checkpoint from an option
+        # value such as `--runtime torch` when the model comes from TOML.
+        cli.root_parser.add_argument("model", nargs="?", default=SUPPRESS)
         return (
             init_settings,  # Values passed to the constructor override all other sources.
-            CliSettingsSource(
-                settings_cls,
-                cli_parse_args=True,
-                cli_implicit_flags=True,
-                cli_kebab_case=True,
-            ),
+            cli(args=True),
             EnvSettingsSource(settings_cls, env_prefix="HERETIC_"),
             dotenv_settings,
             file_secret_settings,
@@ -645,7 +655,10 @@ class Settings(BaseSettings):
             for name, field in cls.model_fields.items()
             if field.exclude
         }
-        return InitOnlySettings.model_validate(values | excluded)
+        restored = values | excluded
+        # Studies and v4 manifests saved before runtime selection were Torch-only.
+        restored.setdefault("runtime", RuntimeKind.TORCH)
+        return InitOnlySettings.model_validate(restored)
 
 
 class InitOnlySettings(Settings):
