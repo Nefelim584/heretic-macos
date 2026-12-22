@@ -17,9 +17,11 @@ from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 from transformers import (
     AutoModelForCausalLM,
     AutoTokenizer,
+    LlamaConfig,
     PreTrainedTokenizerBase,
     PreTrainedTokenizerFast,
     Qwen2Config,
+    Qwen2MoeConfig,
     set_seed,
 )
 
@@ -108,6 +110,97 @@ def build_tiny_qwen2(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Pa
     tokenizer.save_pretrained(source)
 
     converted = tmp_path_factory.mktemp("tiny-qwen2-mlx") / "mlx"
+    convert(str(source), str(converted), dtype="float32")
+    return source, converted
+
+
+def build_tiny_llama_with_bias(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Path, Path]:
+    """Tiny Llama checkpoint with non-zero attention and MLP biases: (torch, MLX)."""
+    from mlx_lm.convert import convert
+
+    source = tmp_path_factory.mktemp("tiny-llama-bias")
+    tokenizer_dir = tmp_path_factory.mktemp("tokenizer-llama-bias")
+    set_seed(12345)
+
+    make_tokenizer().save_pretrained(tokenizer_dir)
+    tokenizer = cast(
+        PreTrainedTokenizerBase, AutoTokenizer.from_pretrained(tokenizer_dir)
+    )
+    vocab_size = max(tokenizer.get_vocab().values()) + 1
+
+    config = LlamaConfig(
+        vocab_size=vocab_size,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=64,
+        rms_norm_eps=1e-6,
+        tie_word_embeddings=False,
+        attention_bias=True,
+        mlp_bias=True,
+    )
+    model = AutoModelForCausalLM.from_config(config, dtype=torch.float32)
+    # Give every bias a non-zero deterministic pattern so bias handling is exercised.
+    bias_gen = torch.Generator().manual_seed(99)
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if name.endswith(".bias"):
+                param.copy_(torch.randn(param.shape, generator=bias_gen) * 0.25)
+
+    model.save_pretrained(source, safe_serialization=True)
+    tokenizer.save_pretrained(source)
+
+    converted = tmp_path_factory.mktemp("tiny-llama-bias-mlx") / "mlx"
+    convert(str(source), str(converted), dtype="float32")
+    return source, converted
+
+
+def build_tiny_qwen2_moe(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[Path, Path]:
+    """Tiny Qwen2-MoE checkpoint (6 routed experts, top-2, + shared expert): (torch, MLX)."""
+    from mlx_lm.convert import convert
+
+    source = tmp_path_factory.mktemp("tiny-qwen2-moe")
+    tokenizer_dir = tmp_path_factory.mktemp("tokenizer-qwen2-moe")
+    set_seed(12345)
+
+    make_tokenizer().save_pretrained(tokenizer_dir)
+    tokenizer = cast(
+        PreTrainedTokenizerBase, AutoTokenizer.from_pretrained(tokenizer_dir)
+    )
+    vocab_size = max(tokenizer.get_vocab().values()) + 1
+
+    config = Qwen2MoeConfig(
+        vocab_size=vocab_size,
+        hidden_size=64,
+        intermediate_size=128,
+        moe_intermediate_size=48,
+        shared_expert_intermediate_size=48,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        num_experts=6,
+        num_experts_per_tok=2,
+        decoder_sparse_step=1,
+        max_position_embeddings=64,
+        rms_norm_eps=1e-6,
+        tie_word_embeddings=False,
+        hidden_act="silu",
+    )
+    # Match transformers 5.x's rope_parameters.rope_theta so mlx-lm doesn't
+    # fall back to its own default (1_000_000 vs 10_000).
+    cast(Any, config).rope_theta = 10000.0
+    AutoModelForCausalLM.from_config(config, dtype=torch.float32).save_pretrained(
+        source, safe_serialization=True
+    )
+    tokenizer.save_pretrained(source)
+
+    converted = tmp_path_factory.mktemp("tiny-qwen2-moe-mlx") / "mlx"
     convert(str(source), str(converted), dtype="float32")
     return source, converted
 

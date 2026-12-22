@@ -31,6 +31,7 @@ from transformers.generation import (
 )
 
 from .abliteration_math import compute_abliteration_factors
+from .ara_math import optimize_ara_factors
 from .backends import (
     Backend,
     DeviceClass,
@@ -672,6 +673,72 @@ class Model(ModelRuntime, ModifierRuntime):
         weight_B = cast(Tensor, module.lora_B["default"].weight)
         weight_A.data = lora_A.to(weight_A.dtype)
         weight_B.data = lora_B.to(weight_B.dtype)
+
+    def ara_projection(
+        self,
+        *,
+        layer_index: int,
+        component: str,
+        module_index: int,
+        good_input: Tensor,
+        good_output: Tensor,
+        bad_input: Tensor,
+        bad_output: Tensor,
+        preserve_row_magnitudes: bool,
+        preserve_good_behavior_weight: float,
+        steer_bad_behavior_weight: float,
+        overcorrect_relative_weight: float,
+        neighbor_count: int,
+        n_optimization_steps: int,
+        learning_rate: float,
+        max_iter: int,
+        history_size: int,
+        generator: torch.Generator,
+        on_step: Callable[[int, float], None] | None = None,
+    ) -> None:
+        # Guard against calling this method at the wrong time.
+        assert isinstance(self.model, PeftModel)
+
+        module: Any = self.get_layer_modules(layer_index)[component][module_index]
+
+        # We need the base weight in float32 to compute the effective weight.
+        base_weight = cast(Tensor, module.base_layer.weight)
+        quant_state = getattr(base_weight, "quant_state", None)
+
+        if quant_state is None:
+            W_base = base_weight.to(torch.float32)
+        else:
+            # Use the original dequantization logic from bitsandbytes.
+            W_base = BNB_F.dequantize_4bit(
+                base_weight.data,
+                quant_state,
+            ).to(torch.float32)
+
+        lora_A = cast(Tensor, module.lora_A["default"].weight)
+        lora_B = cast(Tensor, module.lora_B["default"].weight)
+        bias = cast(Tensor | None, module.base_layer.bias)
+
+        optimize_ara_factors(
+            base_weight=W_base,
+            bias=bias,
+            good_input=good_input,
+            good_output=good_output,
+            bad_input=bad_input,
+            bad_output=bad_output,
+            lora_A=lora_A,
+            lora_B=lora_B,
+            preserve_row_magnitudes=preserve_row_magnitudes,
+            preserve_good_behavior_weight=preserve_good_behavior_weight,
+            steer_bad_behavior_weight=steer_bad_behavior_weight,
+            overcorrect_relative_weight=overcorrect_relative_weight,
+            neighbor_count=neighbor_count,
+            n_optimization_steps=n_optimization_steps,
+            learning_rate=learning_rate,
+            max_iter=max_iter,
+            history_size=history_size,
+            generator=generator,
+            on_step=on_step,
+        )
 
     def reset_model(self) -> bool:
         """

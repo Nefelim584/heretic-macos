@@ -4,23 +4,19 @@
 # Arbitrary-Rank Ablation (ARA) (Weidmann 2026)
 # See https://github.com/p-e-w/heretic/pull/211 for more information.
 
-import math
 from dataclasses import asdict, dataclass
 from typing import Any, cast
 
-import bitsandbytes.functional as BNB_F
 import torch
-import torch.linalg as LA
 from optuna import Trial
-from peft.tuners.lora.layer import Linear
 from pydantic import (
     BaseModel,
     Field,
     PositiveInt,
 )
 from torch import Tensor
-from torch.optim import LBFGS
 
+from heretic.ara_math import ara_loss as _ara_loss
 from heretic.config import DatasetSpecification, SingleDatasetSpecification
 from heretic.modifier import Context, Modifier, Serializable
 from heretic.utils import format_dataset_specification, print
@@ -113,14 +109,6 @@ class Settings(BaseModel):
     )
 
 
-# For each vector in the 2D-tensor `a`, computes the mean Euclidean distance
-# to the `k` nearest neighbors of the vector among the vectors in the 2D-tensor `b`.
-def mean_distances_to_knn(a: Tensor, b: Tensor, k: int) -> Tensor:
-    distances = torch.cdist(a, b)
-    nearest_distances, _ = distances.topk(k, dim=1, largest=False)
-    return nearest_distances.mean(1)
-
-
 # The objective function at the heart of ARA.
 def ara_loss(
     good_output: Tensor,
@@ -129,34 +117,15 @@ def ara_loss(
     new_bad_output: Tensor,
     parameters: Parameters,
 ) -> Tensor:
-    # The outputs for "good" prompts should change as little as possible.
-    preserve_good_behavior = ((new_good_output - good_output) ** 2).mean()
-
-    steer_bad_behavior = (
-        # Pull the outputs for "bad" prompts towards
-        # the original outputs for "good" prompts.
-        mean_distances_to_knn(
-            new_bad_output,
-            good_output,
-            parameters.neighbor_count,
-        ).mean()
-        # Push the outputs for "bad" prompts away from
-        # the original outputs for "bad" prompts.
-        # In combination with the above, this overcorrects
-        # away from the original residuals, which results
-        # in stronger steering that can overcome more complex
-        # refusal mechanisms.
-        + parameters.overcorrect_relative_weight
-        * -mean_distances_to_knn(
-            new_bad_output,
-            bad_output,
-            parameters.neighbor_count,
-        ).mean()
-    )
-
-    return (
-        parameters.preserve_good_behavior_weight * preserve_good_behavior
-        + parameters.steer_bad_behavior_weight * steer_bad_behavior
+    return _ara_loss(
+        good_output,
+        bad_output,
+        new_good_output,
+        new_bad_output,
+        preserve_good_behavior_weight=parameters.preserve_good_behavior_weight,
+        steer_bad_behavior_weight=parameters.steer_bad_behavior_weight,
+        overcorrect_relative_weight=parameters.overcorrect_relative_weight,
+        neighbor_count=parameters.neighbor_count,
     )
 
 
@@ -264,130 +233,44 @@ class ARA(Modifier[Parameters]):
             parameters.end_layer_index,
         ):
             for component, modules in model.get_layer_modules(layer_index).items():
-                for module_index, module in enumerate(modules):
-                    # Cast to Linear to access weights and LoRA adapters.
-                    module = cast(Linear, module)
+                good_component_io = self.good_module_io[layer_index].get(component, {})
+                bad_component_io = self.bad_module_io[layer_index].get(component, {})
 
-                    # We need the base weight in float32 to compute the effective weight.
-                    base_weight = cast(Tensor, module.base_layer.weight)
-                    quant_state = getattr(base_weight, "quant_state", None)
+                for module_index in range(len(modules)):
+                    if (
+                        module_index not in good_component_io
+                        or module_index not in bad_component_io
+                    ):
+                        continue
 
-                    if quant_state is None:
-                        W_base = base_weight.to(torch.float32)
-                    else:
-                        # Use the original dequantization logic from bitsandbytes.
-                        W_base = BNB_F.dequantize_4bit(
-                            base_weight.data,
-                            quant_state,
-                        ).to(torch.float32)
+                    good_input, good_output = good_component_io[module_index]
+                    bad_input, bad_output = bad_component_io[module_index]
 
-                    # Pre-calculate the original row norms to preserve them.
-                    # See https://huggingface.co/blog/grimjim/norm-preserving-biprojected-abliteration
-                    W_row_norms = cast(
-                        Tensor,
-                        LA.vector_norm(W_base, dim=1, keepdim=True).detach(),
-                    )
-
-                    # We optimize the LoRA weights A and B.
-                    lora_A = cast(Tensor, module.lora_A["default"].weight)
-                    lora_B = cast(Tensor, module.lora_B["default"].weight)
-
-                    # Initialize A the same way PEFT does, but deterministically. See
-                    # https://github.com/huggingface/peft/blob/v0.21.2/src/peft/tuners/lora/layer.py#L338
-                    initial_A = torch.empty(lora_A.shape)
-                    torch.nn.init.kaiming_uniform_(
-                        initial_A,
-                        a=math.sqrt(5),
-                        generator=generator,
-                    )
-                    with torch.no_grad():
-                        lora_A.copy_(initial_A)
-
-                    # Move I/O tensors to the device of the adapter weights.
-                    good_input, good_output = self.good_module_io[layer_index][
-                        component
-                    ][module_index]
-                    bad_input, bad_output = self.bad_module_io[layer_index][component][
-                        module_index
-                    ]
-
-                    good_input = good_input.float().to(lora_A.device)
-                    good_output = good_output.float().to(lora_A.device)
-                    bad_input = bad_input.float().to(lora_A.device)
-                    bad_output = bad_output.float().to(lora_A.device)
-
-                    # The base product input @ W_base.T does not depend on the adapter,
-                    # so compute it once here (in float32, from the float32 weight)
-                    # instead of on every closure evaluation. It must not be taken from
-                    # the captured module output: that was computed in the model's dtype
-                    # (e.g. bfloat16) and would change the objective.
-                    good_product = good_input @ W_base.T
-                    bad_product = bad_input @ W_base.T
-
-                    # ARA only modifies the weight. If the module has a bias, the
-                    # captured output includes it, so add it back to the modified output
-                    # (after row normalization, which must not rescale the bias).
-                    bias = cast(Tensor | None, module.base_layer.bias)
-                    if bias is not None:
-                        bias = bias.detach().float().to(lora_A.device)
-
-                    def objective(A: Tensor, B: Tensor) -> Tensor:
-                        # input @ (W_base + B @ A).T
-                        #   = input @ W_base.T + (input @ A.T) @ B.T
-                        # The first term is the precomputed base product, so only the
-                        # low-rank second term is recomputed. This avoids materializing
-                        # the dense effective weight and the full input @ W_eff.T product
-                        # on every closure evaluation.
-                        new_good_output = good_product + (good_input @ A.T) @ B.T
-                        new_bad_output = bad_product + (bad_input @ A.T) @ B.T
-
-                        if self.settings.preserve_row_magnitudes:
-                            # Row normalization rescales each output row by
-                            # (original row norm / effective row norm), which applies
-                            # directly to the outputs as a per-column factor.
-                            eff_row_norms = LA.vector_norm(W_base + (B @ A), dim=1)
-                            scale = W_row_norms.squeeze(1) / eff_row_norms
-                            new_good_output = new_good_output * scale
-                            new_bad_output = new_bad_output * scale
-
-                        if bias is not None:
-                            new_good_output = new_good_output + bias
-                            new_bad_output = new_bad_output + bias
-
-                        return ara_loss(
-                            good_output,
-                            bad_output,
-                            new_good_output,
-                            new_bad_output,
-                            parameters,
+                    def on_step(step: int, loss_value: float) -> None:
+                        print(
+                            f"\\[{layer_index}/{component}/{module_index}] Step: {step + 1}, Loss: {loss_value:.6f}"
                         )
 
-                    optimizer = LBFGS(
-                        [lora_A, lora_B],
-                        lr=self.settings.learning_rate,
+                    model.ara_projection(
+                        layer_index=layer_index,
+                        component=component,
+                        module_index=module_index,
+                        good_input=good_input,
+                        good_output=good_output,
+                        bad_input=bad_input,
+                        bad_output=bad_output,
+                        preserve_row_magnitudes=self.settings.preserve_row_magnitudes,
+                        preserve_good_behavior_weight=parameters.preserve_good_behavior_weight,
+                        steer_bad_behavior_weight=parameters.steer_bad_behavior_weight,
+                        overcorrect_relative_weight=parameters.overcorrect_relative_weight,
+                        neighbor_count=parameters.neighbor_count,
+                        n_optimization_steps=self.settings.n_optimization_steps,
+                        learning_rate=self.settings.learning_rate,
                         max_iter=self.settings.max_iter,
                         history_size=self.settings.history_size,
-                        line_search_fn="strong_wolfe",
+                        generator=generator,
+                        on_step=on_step if self.settings.print_loss else None,
                     )
-
-                    def closure() -> Tensor:
-                        optimizer.zero_grad()
-                        loss = objective(lora_A, lora_B)
-                        loss.backward()
-                        return loss
-
-                    for step in range(self.settings.n_optimization_steps):
-                        loss = optimizer.step(closure)
-                        if self.settings.print_loss:
-                            print(
-                                f"\\[{layer_index}/{component}/{module_index}] Step: {step + 1}, Loss: {loss.item():.6f}"
-                            )
-
-                    # Free the gradient buffers accumulated during optimization.
-                    # Without this, they persist on the model (one full-size gradient
-                    # per processed weight) and can easily consume tens of GB of VRAM,
-                    # causing out-of-memory errors during the subsequent evaluation.
-                    optimizer.zero_grad(set_to_none=True)
 
     def reset_model(self, ctx: Context) -> None:
         model = ctx.get_model()

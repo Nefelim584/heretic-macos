@@ -25,10 +25,10 @@ MPS-specific residency warning) may access the concrete ``Model`` attributes
 runtime rejects those features explicitly instead of emulating them.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any, Protocol, runtime_checkable
 
-from torch import Tensor
+from torch import Generator, Tensor
 
 from .utils import Prompt
 
@@ -176,4 +176,29 @@ class ModifierRuntime(Protocol):
         ``direction`` is the residual direction at the layer, ``weight`` the
         ablation strength, ``row_normalization`` one of ``"none"``/``"pre"``/``"full"``.
         """
+        ...
+
+    def ara_projection(
+        self,
+        *,
+        layer_index: int,
+        component: str,
+        module_index: int,
+        good_input: Tensor,
+        good_output: Tensor,
+        bad_input: Tensor,
+        bad_output: Tensor,
+        preserve_row_magnitudes: bool,
+        preserve_good_behavior_weight: float,
+        steer_bad_behavior_weight: float,
+        overcorrect_relative_weight: float,
+        neighbor_count: int,
+        n_optimization_steps: int,
+        learning_rate: float,
+        max_iter: int,
+        history_size: int,
+        generator: Generator,
+        on_step: Callable[[int, float], None] | None = None,
+    ) -> None:
+        """Optimize the ARA update for one projection and write it into its adapter."""
         ...
