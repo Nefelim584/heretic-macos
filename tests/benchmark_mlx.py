@@ -41,7 +41,9 @@ BAD = {
 }
 
 
-def configuration(runtime: str, checkpoint: Path, work: Path) -> dict[str, Any]:
+def configuration(
+    runtime: str, checkpoint: Path, work: Path, trials: int
+) -> dict[str, Any]:
     return {
         "runtime": runtime,
         "model": str(checkpoint.resolve(strict=True)),
@@ -52,8 +54,9 @@ def configuration(runtime: str, checkpoint: Path, work: Path) -> dict[str, Any]:
         "batch_size": 2,
         "max_response_length": 10,
         "response_prefix": "\n</think>\n\n",
-        "n_trials": 1,
-        "n_startup_trials": 1,
+        # Keep the sampled parameters independent of runtime-specific scores.
+        "n_trials": trials,
+        "n_startup_trials": trials,
         "trial_index": 0,
         "model_action": "save",
         "export_strategy": "adapter",
@@ -147,12 +150,16 @@ def benchmark(settings: Settings, short: bool) -> None:
 
     from heretic.main import run
 
-    timings: dict[str, float] = defaultdict(float)
+    # Setup, one block per trial, then restoration and export.
+    blocks: list[dict[str, float]] = [defaultdict(float)]
     inputs: list[list[int]] = []
     lengths: list[int] = []
-    logits: list[torch.Tensor] = []
-    parameters = []
-    scores = {}
+    parameters: list[dict[str, Any]] = []
+    scores: list[dict[str, float]] = []
+    fast_resets: list[bool] = []
+    best: tuple[float, ...] | None = None
+    selected = 0
+    baseline = latest = trial = None
     start = end = first = 0.0
     peak = 0
     probe = []
@@ -160,34 +167,54 @@ def benchmark(settings: Settings, short: bool) -> None:
     # Instrument the actual CLI, including its journal, reset and restoration.
     # No extra forward passes or token-by-token barriers inside the timed run.
     with ExitStack() as stack:
+        reset = cls.reset_model
+
+        def record_reset(model):
+            fast = reset(model)
+            fast_resets.append(fast)
+            return fast
+
+        stack.enter_context(patch.object(cls, "reset_model", record_reset))
 
         def measure(owner: Any, name: str, stage: str) -> None:
             original = getattr(owner, name)
 
             @wraps(original)
             def measured(*args, **kwargs):
-                nonlocal start, end, first, peak, probe, scores
+                nonlocal start, end, first, peak, probe
+                nonlocal baseline, latest, trial, best, selected
+                if stage == "reset":
+                    blocks.append(defaultdict(float))
                 if stage == "generation":
                     first = 0.0
                 t = perf_counter()
                 result = original(*args, **kwargs)
                 sync()
                 now = perf_counter()
-                timings[stage] += now - t
+                blocks[-1][stage] += now - t
                 if stage == "load":
                     start = t
                     check_model(args[0])
                 elif stage == "generation":
                     if not t < first <= now:
                         raise RuntimeError("Missing first-token boundary")
-                    timings["prompt"] += first - t
+                    blocks[-1]["prompt"] += first - t
                 elif stage == "kl_prefill":
-                    logits.append(result)
-                    probe = args[1]
+                    if baseline is None:
+                        baseline = result
+                        probe = args[1]
+                    else:
+                        latest = result
                 elif stage == "modify":
                     parameters.append(args[2].to_dict())
                 elif name == "get_scores":
-                    scores = {label: score.value for label, score in result}
+                    # The CLI picks the first sorted Pareto trial. Both objectives
+                    # minimize, so retain only the lexicographic winner's logits.
+                    values = args[0].get_objective_values(result)
+                    if best is None or values < best:
+                        best, selected, trial = values, len(scores), latest
+                    latest = None
+                    scores.append({label: score.value for label, score in result})
                 elif stage == "export":
                     end = now
                     peak = peak_footprint()
@@ -271,14 +298,30 @@ def benchmark(settings: Settings, short: bool) -> None:
         measure(cls, "save_adapter", "export")
         run()
 
-    if not end or len(parameters) != 2 or parameters[0] != parameters[1]:
-        raise RuntimeError("The CLI did not restore and export the measured trial")
-    if len(inputs) != 48 or len(lengths) != 16 or not all(lengths):
+    n = settings.n_trials
+    if (
+        not end
+        or len(scores) != n
+        or len(parameters) != n + 1
+        or parameters[selected] != parameters[-1]
+        or baseline is None
+        or trial is None
+    ):
+        raise RuntimeError("The CLI did not restore and export the selected trial")
+    if len(fast_resets) != n + 1 or not all(fast_resets):
+        raise RuntimeError(f"Expected {n + 1} fast resets, got {fast_resets}")
+    # Two training sets once, then KL and KeywordRate at baseline and per trial.
+    if len(inputs) != 16 * (n + 2) or len(lengths) != 8 * (n + 1) or not all(lengths):
         raise RuntimeError(
             f"Unexpected workload: {len(inputs)} prompts, responses {lengths}"
         )
-    timings["evaluation"] -= timings["kl_prefill"] + timings["generation"]
-    timings["decode"] = timings.pop("generation") - timings["prompt"]
+    timings: dict[str, float] = defaultdict(float)
+    for block in blocks:
+        if "evaluation" in block:
+            block["evaluation"] -= block["kl_prefill"] + block["generation"]
+            block["decode"] = block.pop("generation") - block["prompt"]
+        for stage, seconds in block.items():
+            timings[stage] += seconds
     timings["other"] = end - start - sum(timings.values())
     print(
         json.dumps(
@@ -292,8 +335,18 @@ def benchmark(settings: Settings, short: bool) -> None:
                 ).hexdigest(),
                 "prompt_lengths": list(map(len, inputs)),
                 "output_lengths": lengths,
-                "parameters": parameters[0],
-                "scores": scores,
+                "parameters": parameters[selected],
+                "scores": scores[selected],
+                "selected_trial": selected + 1,
+                "fast_resets": sum(fast_resets),
+                "setup_stages_s": blocks[0],
+                "trials": [
+                    {"parameters": params, "scores": result, "stages_s": block}
+                    for params, result, block in zip(
+                        parameters[:-1], scores, blocks[1:-1], strict=True
+                    )
+                ],
+                "restore_stages_s": blocks[-1],
             },
             indent=2,
             allow_nan=False,
@@ -309,7 +362,6 @@ def benchmark(settings: Settings, short: bool) -> None:
         restored.model.eval()
     else:
         restored.model = PeftModel.from_pretrained(restored.model, adapter)
-    baseline, trial = logits
     actual = restored.get_logits_batched(probe)
     if not torch.isfinite(actual).all() or torch.equal(baseline, trial):
         raise ValueError("Non-finite or unchanged logits")
@@ -323,14 +375,22 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("runtime", choices=["torch", "mlx"])
     parser.add_argument("checkpoint", type=Path)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--short", action="store_true", help="One warmup + three generation batches"
     )
+    mode.add_argument(
+        "--trials", type=int, default=1, help="Seeded startup trials (default: 1)"
+    )
     args = parser.parse_args()
+    if args.trials < 1:
+        parser.error("--trials must be positive")
     with tempfile.TemporaryDirectory() as work:
         path = Path(work) / "config.toml"
         path.write_text(
-            tomli_w.dumps(configuration(args.runtime, args.checkpoint, Path(work))),
+            tomli_w.dumps(
+                configuration(args.runtime, args.checkpoint, Path(work), args.trials)
+            ),
             encoding="utf-8",
         )
         # Do not let a user's runtime, study or export path override the benchmark.

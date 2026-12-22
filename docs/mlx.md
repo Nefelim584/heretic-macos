@@ -202,13 +202,77 @@ artifacts matching `SHA256SUMS.mlx`. See [`tests/README.md`](../tests/README.md)
 
 ## 4-bit performance on Apple Silicon
 
-On this one-trial Qwen3.5-4B workload,
-loading through adapter export was **2.70× faster** than Torch/MPS NF4,
+### Three trials with fast reset
+
+On the M1 Pro with 16 GiB, MLX completed a three-trial Qwen3.5-4B study
+**3.28× faster** than Torch/MPS, with **10.2% less peak process memory**.
+This compares two 4-bit workflows, not identical quantizers. It does not
+isolate the effect of reset or establish equal model quality.
+
+One CLI run per runtime, in separate processes, MLX first. Both used the
+[workload below](#workload-and-correctness) with three seeded startup
+trials instead of one. No separate generation warmup was run. Timings
+include baseline evaluation, restoring the selected trial and saving its
+adapter. Rows above the total are exclusive, in seconds.
+
+| Stage | MLX affine 4-bit | Torch/MPS NF4 |
+|---|---:|---:|
+| Initial local load | 3.5529 | 14.8947 |
+| Residual capture and means | 4.7383 | 13.3976 |
+| Reset before each trial and restoration | 0.0018 | 0.0128 |
+| Apply modifier four times | 17.2564 | 18.3741 |
+| KL first-token prefill | 9.5279 | 29.4206 |
+| Generation prompt prefill | 11.4293 | 19.5146 |
+| Decode and return responses | 9.1463 | 88.8034 |
+| Other evaluation work | 0.1655 | 0.1473 |
+| Adapter export | 0.0142 | 0.2139 |
+| Other setup, study and CLI work | 0.6890 | 0.7006 |
+| **Total (s)** | **56.522** | **185.480** |
+| **Peak physical footprint (GiB)** | **4.85** | **5.40** |
+
+Both runtimes used the fast path for all four resets. The four MLX calls
+took **1.754 ms combined**. This measures the CLI reset boundary, not the
+cost of materializing every zero: MLX can defer or eliminate work when a
+factor is overwritten. Any deferred work consumed during the run is included
+in the end-to-end time.
+
+| Trial | MLX (s) | MPS (s) | MLX matches | MPS matches | MLX KL | MPS KL |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 11.056 | 39.909 | 8/8 | 7/8 | 0.006581 | 0.004405 |
+| 2 | 12.068 | 39.414 | 7/8 | 7/8 | 0.004063 | 0.005060 |
+| 3 | 12.709 | 39.258 | 7/8 | 7/8 | 0.003719 | 0.004805 |
+
+Trial times sum reset, modification and evaluation only. On MLX the three
+trials took 35.833 s: **64.8% evaluation** and **35.2% modification**.
+The two prompt prefills together took 16.266 s (45.4% of trial time);
+decode took 19.3%. Profile prefill next, rather than optimizing reset
+further. On MPS, decode alone took 56.0% of trial time.
+
+**Comparability and export checks:**
+
+- Both runs processed the same 80 unpadded sequences (2,761 tokens,
+  30–43 each; SHA-256 of JSON token IDs
+  `e41b3b1cf19d4119b32770c220fa74c11297b17bb0b577c332d130eed72e4283`)
+  and generated 32 × 10 tokens. KeywordRate flagged all eight baseline
+  responses on both runtimes.
+- Setting `n_startup_trials = n_trials` keeps Optuna from adapting later
+  suggestions to runtime-specific scores. All three parameter sets matched
+  exactly. Trial 1 reproduced each runtime's earlier one-trial scores.
+- The CLI selected trial 3 on MLX and trial 1 on MPS. Each adapter, reloaded
+  on its own clean base, reproduced the selected trial's eight KL logit
+  vectors exactly. The largest absolute changes from baseline were 1.51953125
+  and 1.59375 respectively.
+- Do not compare the three-trial totals with the earlier one-trial totals
+  as a before/after speedup: both the trial count and the restored
+  parameters can change. These measurements do not cover ARA or merged export.
+
+### One trial before fast reset (2026-12-22)
+
+On this one-trial Qwen3.5-4B workload, MLX was **2.70× faster** than
+Torch/MPS NF4 from loading through adapter export,
 above the 1.5× target. Peak process memory was **25.7% higher**. This is a
 comparison of two practical 4-bit workflows, not of identical quantizers or
 of equal output quality.
-
-### Results (2026-12-22)
 
 One full CLI run per runtime, in separate processes, MLX first. Wall-clock
 seconds include the baseline, trial, restoration of that trial and saving
@@ -305,11 +369,16 @@ mlx_path=./models/qwen3.5-4b-mlx-g64
 .venv/bin/python -m mlx_lm convert --hf-path "$base" --mlx-path "$mlx_path" \
   --dtype bfloat16 -q --q-bits 4 --q-group-size 64 --q-mode affine
 bench() { PYTHONPATH="$PWD/src" .venv/bin/python tests/benchmark_mlx.py "$@"; }
-bench mlx "$mlx_path" --short
-bench torch "$base" --short
-bench mlx "$mlx_path"
-bench torch "$base"
+bench mlx "$mlx_path" --trials 3
+bench torch "$base" --trials 3
 ```
+
+Omit `--trials` for a single trial with the current reset implementation.
+Use `--short` **instead of** `--trials` for the separate generation warmup
+and three repeats. The full-run JSON includes setup, each trial's parameters,
+scores and stage times, the 1-based selected trial, the fast-reset count and
+the restoration/export stages. The script checks that the restored parameters
+match the selected trial before verifying its exported weights.
 
 [`benchmark_mlx.py`](../tests/benchmark_mlx.py) times Heretic's `run()`
 from model construction through `save_adapter`, synchronizing at stage
