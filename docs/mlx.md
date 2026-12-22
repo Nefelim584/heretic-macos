@@ -169,3 +169,17 @@ When generating `reproduce/reproduce.json` (schema version `"4"`):
 - Older Torch version-4 manifests without `runtime` or `checkpoint` fields
   default to `runtime = "torch"` and stay fully compatible (installing `[mlx]`
   locally does not cause spurious mismatches when reproducing a Torch manifest).
+
+## End-to-End Verification
+
+MLX end-to-end scenarios are isolated under `tests/mlx_e2e/` (outside the Torch
+`tests/*/config.toml` suite) and have a dedicated runner requiring a working
+Metal GPU:
+
+```sh
+uv run tests/run_mlx_tests.py
+```
+
+Pass `--verify-determinism` to verify two independent runs produce byte-identical
+artifacts matching `SHA256SUMS.mlx`. See [`tests/README.md`](../tests/README.md)
+(section 4) for details.

@@ -176,3 +176,37 @@ file is required, and a platform without its own file can still match another
 platform's hashes. The test suite enforces that any `.macos` set is all-or-none
 across the e2e directories.
 
+## 4. MLX runtime (Apple Silicon)
+
+MLX end-to-end scenarios live under `tests/mlx_e2e/*/config.toml` — outside
+`tests/*/config.toml` so `tests/run_tests.py` and the `.macos` completeness
+checks never discover them or mix Torch and MLX baselines.
+
+Prerequisites:
+
+- Apple Silicon Mac (`arm64` Python 3.11+).
+- Optional `[mlx]` extra installed (`uv sync --extra mlx`).
+- Working Metal GPU (`mlx.core.metal.is_available() == True`). Hosted macOS
+  runners without Metal do not run this suite.
+
+### Running MLX end-to-end tests
+
+```bash
+uv run tests/run_mlx_tests.py
+```
+
+For each scenario, the runner executes Heretic with `runtime = "mlx"`, reloads
+the exported adapter or merged checkpoint directly in `mlx_lm.load(...)`,
+verifies finite modified logits and greedy generation, and checks every output
+file against `SHA256SUMS.mlx`.
+
+Useful flags:
+
+- `--only NAME` (repeatable): run specific scenario(s) under `tests/mlx_e2e/`.
+- `--verify-determinism`: run each scenario twice in fresh subprocesses with
+  distinct `PYTHONHASHSEED` values and require byte-identical outputs.
+- `--generate-hashes`: verify two independent runs match byte-for-byte before
+  writing `SHA256SUMS.mlx`. Never record hashes from a non-deterministic run.
+- `--offline`: run in Hugging Face offline mode when models/datasets are cached.
+
+

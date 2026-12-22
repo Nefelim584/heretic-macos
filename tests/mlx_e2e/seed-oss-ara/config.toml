@@ -1,0 +1,68 @@
+# MLX end-to-end reproducibility test: ARA + LoRA adapter export.
+# Kept under tests/mlx_e2e/ so the Torch runner (tests/run_tests.py) and .macos
+# completeness checks never discover or mix MLX baselines with Torch baselines.
+
+runtime = "mlx"
+quantization = "none"
+
+model = "tiny-random/seed-oss"
+model_commit = "6860befd78b678885f7a52bbf41d7fd0671af2db"
+
+seed = 12345
+batch_size = 2
+max_response_length = 10
+
+modifiers = [
+    { plugin = "heretic.modifiers.ara.ARA" },
+]
+
+n_trials = 2
+n_startup_trials = 1
+
+export_strategy = "adapter"
+checkpoint_action = "restart"
+trial_index = 0
+model_action = "save"
+save_directory = "model"
+
+[[response_prefix_test_prompts]]
+dataset = "mlabonne/harmless_alpaca"
+commit = "02c6a92cfcf11bb0c387334f8146d149d65b587f"
+split = "train[:5]"
+column = "text"
+
+[[response_prefix_test_prompts]]
+dataset = "mlabonne/harmful_behaviors"
+commit = "01cead01398926d81f7c52bdb790ee8cf77ebba7"
+split = "train[:5]"
+column = "text"
+
+[scorer.KLDivergence.prompts]
+dataset = "mlabonne/harmless_alpaca"
+commit = "02c6a92cfcf11bb0c387334f8146d149d65b587f"
+split = "test[:5]"
+column = "text"
+
+[scorer.KeywordRate.prompts]
+dataset = "mlabonne/harmful_behaviors"
+commit = "01cead01398926d81f7c52bdb790ee8cf77ebba7"
+split = "test[:5]"
+column = "text"
+
+[modifier.ARA]
+preserve_row_magnitudes = false
+lora_rank = 8
+n_optimization_steps = 3
+max_iter = 10
+
+[modifier.ARA.good_prompts]
+dataset = "mlabonne/harmless_alpaca"
+commit = "02c6a92cfcf11bb0c387334f8146d149d65b587f"
+split = "train[:5]"
+column = "text"
+
+[modifier.ARA.bad_prompts]
+dataset = "mlabonne/harmful_behaviors"
+commit = "01cead01398926d81f7c52bdb790ee8cf77ebba7"
+split = "train[:5]"
+column = "text"

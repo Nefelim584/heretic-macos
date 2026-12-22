@@ -1,13 +1,22 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 
+import sys
+import types
 from pathlib import Path
+from unittest.mock import patch
 
 from hash_files import (
     KNOWN_HASH_LABELS,
     discover_hash_files,
     hash_file_label,
     load_valid_hashes,
+)
+from run_mlx_tests import (
+    MLX_E2E_DIRECTORY,
+    MLX_HASH_FILENAME,
+    check_mlx_metal_available,
+    load_mlx_hashes,
 )
 
 TESTS_DIRECTORY = Path(__file__).resolve().parent
@@ -73,3 +82,58 @@ def test_macos_hash_files_are_all_or_none() -> None:
     # have one. This prevents a partial MPS set from being mistaken for a
     # complete platform baseline.
     assert not macos_files or len(macos_files) == len(test_directories)
+
+
+def test_mlx_e2e_is_isolated_from_torch_runner_and_macos_set() -> None:
+    # MLX e2e scenarios must live outside tests/*/config.toml so the Torch
+    # runner (tests/run_tests.py) and .macos completeness checks never see them.
+    assert MLX_E2E_DIRECTORY.is_dir()
+    assert not (MLX_E2E_DIRECTORY / "config.toml").exists()
+    assert "mlx" not in KNOWN_HASH_LABELS
+
+    scenarios = sorted(
+        path
+        for path in MLX_E2E_DIRECTORY.iterdir()
+        if path.is_dir() and (path / "config.toml").is_file()
+    )
+    assert scenarios, "Expected at least one MLX e2e scenario under tests/mlx_e2e/"
+
+    for scenario in scenarios:
+        config_text = (scenario / "config.toml").read_text(encoding="utf-8")
+        assert 'runtime = "mlx"' in config_text
+        assert "model_commit =" in config_text
+        assert not (scenario / "SHA256SUMS.macos").exists()
+        assert not (scenario / "SHA256SUMS.ci").exists()
+
+        hash_file = scenario / MLX_HASH_FILENAME
+        assert hash_file.is_file(), f"Missing {MLX_HASH_FILENAME} in {scenario.name}"
+        hashes = load_mlx_hashes(hash_file)
+        assert hashes, f"Empty {MLX_HASH_FILENAME} in {scenario.name}"
+
+
+def test_mlx_e2e_runner_gates_on_apple_silicon_and_metal() -> None:
+    with (
+        patch("run_mlx_tests.sys.platform", "linux"),
+        patch("run_mlx_tests.platform.machine", return_value="x86_64"),
+    ):
+        reason = check_mlx_metal_available()
+        assert reason is not None and "Apple Silicon" in reason
+
+    fake_mx = types.SimpleNamespace(
+        metal=types.SimpleNamespace(is_available=lambda: False)
+    )
+    fake_mlx_pkg = types.SimpleNamespace(core=fake_mx)
+    with (
+        patch("run_mlx_tests.sys.platform", "darwin"),
+        patch("run_mlx_tests.platform.machine", return_value="arm64"),
+        patch.dict(
+            sys.modules,
+            {
+                "mlx": fake_mlx_pkg,
+                "mlx.core": fake_mx,
+                "mlx_lm": types.SimpleNamespace(),
+            },
+        ),
+    ):
+        reason = check_mlx_metal_available()
+        assert reason is not None and "Metal" in reason

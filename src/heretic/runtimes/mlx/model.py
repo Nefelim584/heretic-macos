@@ -1331,7 +1331,8 @@ class MlxModel(ModelRuntime, ModifierRuntime):
             if not file.is_file():
                 continue
             if (
-                file.name.endswith(".safetensors")
+                file.name.startswith(".")
+                or file.name.endswith(".safetensors")
                 or file.name.endswith(".safetensors.index.json")
                 or file.name.endswith(".npz")
                 or file.name == "README.md"
