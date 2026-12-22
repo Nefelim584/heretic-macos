@@ -73,6 +73,28 @@ def test_mlx_model_implements_runtime_protocols_and_tracks_live_settings(
     settings.batch_size = 3
     settings.response_prefix = "OK "
     assert current_values(model) == (3, "OK ")
+    assert model.reset_model() is True
+
+
+def test_reset_follows_checkpoint_and_revision_changes(
+    paths: tuple[Path, Path], quantized_checkpoint: Path
+) -> None:
+    settings = InitOnlySettings(model=str(paths[1]), runtime=RuntimeKind.MLX)
+    model = MlxModel.from_settings(settings)
+    model.apply_lora(1)
+    settings.model = str(quantized_checkpoint)
+    assert model.reset_model() is False
+    assert model.is_quantized
+    projection = model.get_layer_modules(0)["attn.o_proj"][0]
+    assert isinstance(projection, nn.QuantizedLinear)
+
+    model.apply_lora(4)
+    assert model.reset_model() is True
+    previous = model.model
+    settings.model_commit = "a" * 40
+    assert model.reset_model() is False
+    assert model.model is not previous
+    assert model.reset_model() is True
 
 
 def test_adapter_and_merged_export_reload_in_mlx_lm_float32(
@@ -138,10 +160,27 @@ def test_quantized_4bit_adapter_and_merged_export_preserve_quantization(
     assert meta["quantization"] == {"group_size": 32, "bits": 4, "mode": "affine"}
 
     base_logits = model.get_logits(PROMPTS)
-
-    model.apply_lora(4)
     gen = torch.Generator().manual_seed(7)
     direction = F.normalize(torch.randn(64, generator=gen), dim=0)
+
+    # The next trial changes rank and skips the previously modified MLP.
+    model.apply_lora(1)
+    model.abliterate_projection(
+        layer_index=0,
+        component="mlp.down_proj",
+        module_index=0,
+        direction=direction,
+        weight=0.8,
+        row_normalization="pre",
+        seed=12345,
+    )
+    assert not torch.equal(model.get_logits(PROMPTS), base_logits)
+    assert model.reset_model() is True
+    assert torch.equal(model.get_logits(PROMPTS), base_logits)
+
+    model.apply_lora(4)
+    mlp = model.get_layer_modules(0)["mlp.down_proj"][0]
+    assert mlp.lora_a.shape[-1] == mlp.lora_b.shape[0] == 4
     model.abliterate_projection(
         layer_index=0,
         component="attn.o_proj",
@@ -183,3 +222,9 @@ def test_quantized_4bit_adapter_and_merged_export_preserve_quantization(
     merged_logits = probe_mg.get_logits(PROMPTS)
     assert torch.isfinite(merged_logits).all()
     assert not torch.allclose(merged_logits, base_logits, atol=1e-4)
+
+    # Fusing changed the quantized base; clearing factors cannot undo it.
+    assert model.reset_model() is False
+    assert torch.equal(model.get_logits(PROMPTS), base_logits)
+    model.apply_lora(4)
+    assert model.reset_model() is True

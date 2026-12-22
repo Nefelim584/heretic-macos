@@ -160,11 +160,15 @@ def test_reset_discards_and_reapply_is_deterministic(paths: tuple[Path, Path]) -
     corrected = model.get_logits(PROMPTS)
     assert not torch.allclose(base, corrected, atol=1e-3)
 
-    assert model.reset_model() is False
+    adapter = model.get_layer_modules(LAYER)[COMPONENT][0]
+    assert model.reset_model() is True
+    assert model.get_layer_modules(LAYER)[COMPONENT][0] is adapter
+    assert float(mx.abs(adapter.lora_a).max()) == 0.0
+    assert float(mx.abs(adapter.lora_b).max()) == 0.0
     after_reset = model.get_logits(PROMPTS)
     assert torch.allclose(after_reset, base, atol=1e-4)
 
-    model.apply_lora(1)
+    # A fast reset must leave the adapter ready to write without apply_lora().
     model.set_lora_factors(LAYER, COMPONENT, 0, lora_A.T.numpy(), lora_B.T.numpy())
     reapplied = model.get_logits(PROMPTS)
     assert torch.allclose(reapplied, corrected, atol=1e-4)

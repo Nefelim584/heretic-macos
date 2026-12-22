@@ -426,6 +426,12 @@ def test_moe_ara_full_trial_score_reset_and_export(
 
     # Reset restores baseline logits and KL == 0; re-running is deterministic.
     modifier.reset_model(ctx)
+    for layer_index in range(2):
+        experts = model.get_layer_modules(layer_index)["mlp.down_proj"]
+        # The next trial can skip individual routed experts or the shared one.
+        for adapter in (experts[0].module, experts[NUM_EXPERTS]):
+            assert float(mx.abs(adapter.lora_a).max()) == 0.0
+            assert float(mx.abs(adapter.lora_b).max()) == 0.0
     assert torch.allclose(model.get_logits(PROMPTS), baseline_logits, atol=1e-4)
     assert abs(kl.get_score(ctx).value) < 1e-7
 

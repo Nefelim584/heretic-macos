@@ -365,7 +365,9 @@ class MlxModel(ModelRuntime, ModifierRuntime):
         self._max_response_length = max_response_length
         self._response_prefix = response_prefix
         self._offload_outputs_to_cpu = offload_outputs_to_cpu
+        self._loaded_source: tuple[str, str | None] | None = None
         self._lora_rank: int | None = None
+        self._adapters: list[LoRALinear | LoRASwitchLinear] = []
         # Torch-boundary math (float64 accumulation, randomized low-rank SVD)
         # runs on CPU; the same helpers the Torch runtime uses are reused here.
         self.backend = CpuBackend()
@@ -434,7 +436,15 @@ class MlxModel(ModelRuntime, ModifierRuntime):
             else self._offload_outputs_to_cpu
         )
 
+    def _invalidate_base(self) -> None:
+        # Drop references before replacing weights, including on an interrupted
+        # load or merge. Holding the adapters would retain their base projections.
+        self._loaded_source = None
+        self._lora_rank = None
+        self._adapters.clear()
+
     def _load_checkpoint(self, checkpoint: str, revision: str | None) -> None:
+        self._invalidate_base()
         # Load exactly the requested checkpoint. No implicit conversion and no
         # fallback to a similar model: an unsupported or missing checkpoint is
         # an error the caller must see.
@@ -471,6 +481,7 @@ class MlxModel(ModelRuntime, ModifierRuntime):
             "quantization"
         ) or self.config.get("quantization_config")
         self.is_quantized = self.quantization_config is not None
+        self._loaded_source = (checkpoint, revision)
 
     def checkpoint_metadata(self) -> dict[str, Any]:
         """Return checkpoint revision, quantization, and conversion metadata for reproduce.json."""
@@ -967,22 +978,30 @@ class MlxModel(ModelRuntime, ModifierRuntime):
         parent = self._resolve_parent(layer, path)
         setattr(parent, path[-1], replacement)
 
+    def _zero_lora_weights(self) -> None:
+        # Clear both factors so projections skipped by the next trial also
+        # export identically to a fresh adapter. MLX materializes zeros lazily.
+        for adapter in self._adapters:
+            dtype = _linear_compute_dtype(adapter.linear)
+            adapter.lora_a = mx.zeros(adapter.lora_a.shape, dtype=dtype)
+            adapter.lora_b = mx.zeros(adapter.lora_b.shape, dtype=dtype)
+
     def apply_lora(self, lora_rank: int) -> None:
         """Wrap the modifiable projections with zero-initialized LoRA adapters.
 
         Scale is 1.0: the modifier math writes the full effective delta into
         the factors (the Torch runtime uses ``lora_alpha == rank``).
         """
-        self._lora_rank = lora_rank
+        if self._lora_rank == lora_rank:
+            self._zero_lora_weights()
+            return
+
+        self._adapters.clear()
         for layer in self.get_layers():
             for _, path, module in self._iter_layer_projections(layer):
                 if isinstance(module, (LoRALinear, LoRASwitchLinear)):
-                    dtype = _linear_compute_dtype(module.linear)
-                    module.lora_a = mx.zeros(module.lora_a.shape, dtype=dtype)
-                    module.lora_b = mx.zeros(module.lora_b.shape, dtype=dtype)
-                    continue
-
-                dtype = _linear_compute_dtype(module)
+                    # Changing rank requires new factor shapes, not nested LoRA.
+                    module = module.linear
                 if _is_switch_projection(module):
                     wrapped: Any = LoRASwitchLinear.from_base(
                         module, r=lora_rank, scale=1.0, dropout=0.0
@@ -991,9 +1010,11 @@ class MlxModel(ModelRuntime, ModifierRuntime):
                     wrapped = LoRALinear.from_base(
                         module, r=lora_rank, scale=1.0, dropout=0.0
                     )
-                wrapped.lora_a = mx.zeros(wrapped.lora_a.shape, dtype=dtype)
-                wrapped.lora_b = mx.zeros(wrapped.lora_b.shape, dtype=dtype)
                 self._replace_module(layer, path, wrapped)
+                self._adapters.append(wrapped)
+
+        self._lora_rank = lora_rank
+        self._zero_lora_weights()
 
     def set_lora_factors(
         self,
@@ -1175,9 +1196,13 @@ class MlxModel(ModelRuntime, ModifierRuntime):
         self._write_peft_factors(adapter, expert_index, lora_A_opt, lora_B_opt)
 
     def reset_model(self) -> bool:
-        """Reload the checkpoint, discarding all adapter state."""
-        self._load_checkpoint(self.checkpoint, self.revision)
-        self._lora_rank = None
+        """Reuse the unfused base and adapters unless the requested source changed."""
+        source = (self.checkpoint, self.revision)
+        if self._loaded_source == source:
+            self._zero_lora_weights()
+            return True
+
+        self._load_checkpoint(*source)
         mx.clear_cache()
         return False
 
@@ -1194,6 +1219,7 @@ class MlxModel(ModelRuntime, ModifierRuntime):
         )
 
     def _fuse_lora(self) -> None:
+        self._invalidate_base()
         # Fuse and materialize one projection at a time so quantized checkpoints
         # dequantize, add delta, and re-quantize with bounded single-projection
         # peak memory instead of building a lazy graph across all layers.

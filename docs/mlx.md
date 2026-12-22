@@ -117,6 +117,18 @@ incompatible plugin aborts immediately and names the plugin.
 | Interactive `benchmark` menu (`lm-eval`) | Unavailable | Torch-only (`HFLM`) |
 | Third-party plugins | Opt-in only | Rejected unless `supported_runtimes` includes `"mlx"` |
 
+## Reset between trials
+
+Abliteration and ARA reuse the loaded MLX model and tokenizer between
+trials and when restoring a selected trial. Reset clears both LoRA factors
+on every adapted projection, including routed and shared experts. Layers
+skipped by the next trial therefore contribute no previous correction,
+including in the exported adapter.
+
+Saving an adapter keeps this fast path available. A merged export changes
+the base weights, so the next reset reloads the original checkpoint. Changing
+`model` or `model_commit` also triggers a reload.
+
 ## Export Format, Quantization Retention, and Memory
 
 - **Adapter export (`save_adapter`):** writes `adapters.safetensors` (with outer
@@ -216,10 +228,11 @@ the adapter. Rows above the total are exclusive; rounding affects the sum.
 | **Peak physical footprint (GiB)** | **6.77** | **5.39** |
 
 Scorer initialization, baseline and trial evaluation together took 14.910 s
-on MLX and 62.357 s on MPS, including both prefills and decoding. The largest
-MLX cost was reset (22.5% of wall time): MLX reloads the checkpoint before
-both applications, while Torch clears its LoRA factors in place. Do not
-extrapolate the measured speedup to a long study, ARA or merged export.
+on MLX and 62.357 s on MPS, including both prefills and decoding. These
+measurements **predate fast MLX reset**: the two resets reloaded the MLX
+checkpoint and accounted for 22.5% of wall time. Both runtimes now reuse
+the base between trials. Do not extrapolate the measured speedup to a long
+study, ARA or merged export.
 
 Before the full runs, each runtime generated one warmup batch and then three
 timed batches on the same loaded base model (`test[:2]` from the KeywordRate
