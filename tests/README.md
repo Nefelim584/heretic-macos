@@ -209,4 +209,8 @@ Useful flags:
   writing `SHA256SUMS.mlx`. Never record hashes from a non-deterministic run.
 - `--offline`: run in Hugging Face offline mode when models/datasets are cached.
 
+For the local 4-bit MLX vs MPS benchmark, see the
+[measurement protocol and results](../docs/mlx.md#4-bit-performance-on-apple-silicon).
+It runs separately from the hash checks and never rewrites their baselines.
+
 

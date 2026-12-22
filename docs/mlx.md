@@ -49,8 +49,9 @@ mlx_lm.convert \
   -q --q-bits 4 --q-group-size 64
 ```
 
-On Apple Silicon, the practical speedup comes from **4-bit MLX checkpoints**;
-bf16 MLX is not faster than PyTorch MPS bf16 (see [`mlx-spike.md`](mlx-spike.md)).
+The [full-cycle comparison](#4-bit-performance-on-apple-silicon) below is for
+**4-bit MLX checkpoints**. In the [generation-only spike](mlx-spike.md), bf16
+MLX was slower than PyTorch MPS bf16.
 
 ### 2. Run Heretic with `runtime = "mlx"`
 
@@ -88,11 +89,12 @@ heretic --runtime mlx --model-commit <commit-sha> mlx-community/Qwen3-4B-4bit
 
 - **Explicit checkpoints only:** the checkpoint must load directly with
   `mlx_lm.load(model, revision=model_commit)`.
-- **Text-only models in scope:** multimodal / vision-language architectures are
-  not supported on the MLX runtime.
+- **Text inputs only:** MLX-LM can load the text decoder of Qwen3.5-4B.
+  This does not enable image or video inputs or preserve a vision tower.
 - **Verified architectures:** dense decoder models (Qwen2, Llama including
-  non-zero attention/MLP bias) and `SwitchGLU` MoE (`Qwen2Moe`, including
-  routed experts + shared expert and sparse per-batch routing). Other MoE
+  non-zero attention/MLP bias), Qwen3.5 hybrid text layers (linear and full
+  attention), and `SwitchGLU` MoE (`Qwen2Moe`, including routed experts +
+  shared expert and sparse per-batch routing). Other MoE
   families should be verified separately before relying on them.
 - **Quantization setting:** keep `quantization = "none"` in Heretic config;
   quantization comes from the MLX checkpoint itself. `quantization = "bnb_4bit"`
@@ -183,3 +185,125 @@ uv run tests/run_mlx_tests.py
 Pass `--verify-determinism` to verify two independent runs produce byte-identical
 artifacts matching `SHA256SUMS.mlx`. See [`tests/README.md`](../tests/README.md)
 (section 4) for details.
+
+## 4-bit performance on Apple Silicon
+
+**Keep MLX as an opt-in runtime.** On this one-trial Qwen3.5-4B workload,
+loading through adapter export was **2.70× faster** than Torch/MPS NF4,
+above the 1.5× target. Peak process memory was **25.7% higher**. This is a
+comparison of two practical 4-bit workflows, not of identical quantizers or
+of equal output quality. Torch remains the default.
+
+### Results (2026-12-22)
+
+One full CLI run per runtime, in separate processes, MLX first. Wall-clock
+seconds include the baseline, trial, restoration of that trial and saving
+the adapter. Rows above the total are exclusive; rounding affects the sum.
+
+| Stage | MLX affine 4-bit | Torch/MPS NF4 |
+|---|---:|---:|
+| Initial local load | 3.274 | 17.295 |
+| KL first-token prefill | 4.284 | 15.796 |
+| Generation prompt prefill | 5.905 | 9.580 |
+| Decode and return responses | 4.607 | 36.834 |
+| Residual capture and means | 3.782 | 14.514 |
+| Reset before trial and restoration | 8.769 | 0.020 |
+| Apply modifier twice | 7.440 | 9.075 |
+| Other evaluation work | 0.114 | 0.147 |
+| Adapter export | 0.011 | 1.173 |
+| Other setup, study and CLI work | 0.724 | 0.640 |
+| **Total (s)** | **38.911** | **105.073** |
+| **Peak physical footprint (GiB)** | **6.77** | **5.39** |
+
+Scorer initialization, baseline and trial evaluation together took 14.910 s
+on MLX and 62.357 s on MPS, including both prefills and decoding. The largest
+MLX cost was reset (22.5% of wall time): MLX reloads the checkpoint before
+both applications, while Torch clears its LoRA factors in place. Do not
+extrapolate the measured speedup to a long study, ARA or merged export.
+
+Before the full runs, each runtime generated one warmup batch and then three
+timed batches on the same loaded base model (`test[:2]` from the KeywordRate
+dataset, two prompts, up to 10 new tokens each). These are **not** included
+in the full runs.
+
+| Generation only (s/batch) | Warmup | Repeat 1 | Repeat 2 | Repeat 3 |
+|---|---:|---:|---:|---:|
+| MLX | 3.1766 | 1.2752 | 1.2061 | 1.2128 |
+| Torch/MPS | 5.6756 | 5.2983 | 5.4284 | 5.2494 |
+
+### Workload and correctness
+
+- Apple M1 Pro, 16 GiB unified memory, macOS 26.7.3, arm64 Python 3.12.12.
+  MLX/MLX Metal 0.32.5, mlx-lm 0.32.2, Torch 2.15.0, Transformers 5.18.0,
+  bitsandbytes 0.50.2, PEFT 0.21.2, Optuna 5.0.0, datasets 5.0.1.
+- `Qwen/Qwen3.5-4B` revision `851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a`.
+  MLX-LM converts the text decoder once to affine 4-bit, group 64, bf16
+  non-quantized weights. Torch loads the original checkpoint, including its
+  vision tower, with on-load NF4 double quantization and bf16 compute. All
+  Torch parameters were on MPS. No images, network requests or downloads in
+  the timed workload. Offline MLX conversion, imports and post-export checks
+  are excluded from wall time; Torch's constructor probe is included.
+- System prompt `You are a helpful assistant.`, checkpoint chat template,
+  fixed response prefix `\n</think>\n\n`, greedy, batch size 2, 10 new
+  tokens, `offload_outputs_to_cpu = true`. Both runs used the same `text`
+  columns: `mlabonne/harmless_alpaca` at
+  `02c6a92cfcf11bb0c387334f8146d149d65b587f` and
+  `mlabonne/harmful_behaviors` at `01cead01398926d81f7c52bdb790ee8cf77ebba7`.
+  `train[:8]` each for activation capture; `test[:8]` each for KL and
+  KeywordRate respectively, at baseline and after modification.
+- The 48 ordered, unpadded input sequences matched (30–43 tokens, 1,667
+  total; SHA-256 of JSON token IDs
+  `17a3a6c045cf81a84b436dedb2eb4a16c8809277b783b2eb48968aed426e73b9`).
+  Both generated 16 × 10 tokens. The constructor probe is not part of this count.
+- One seeded startup trial (`12345`), Abliteration, orthogonalization on,
+  `row_normalization = "full"`, rank 3, winsorization quantile 1. The
+  sampled parameters matched exactly: global direction index 15.250742;
+  `(max_weight, max_weight_position, min_weight, min_weight_distance)` was
+  `(0.943192, 25.639790, 0.561713, 17.975456)` for `attn.o_proj` and
+  `(0.893060, 27.886442, 0.583677, 14.159781)` for `mlp.down_proj`
+  (rounded here; the script prints full precision).
+
+Reloading each adapter on a fresh copy of its own base reproduced **all
+eight trial KL logit vectors exactly**. This checks export fidelity, not
+equality across runtimes. The small sample and short responses do not
+establish effectiveness.
+
+| Check | MLX | Torch/MPS |
+|---|---:|---:|
+| Max absolute logit change from base | 1.421875 | 1.593750 |
+| Max absolute reload error | 0 | 0 |
+| KL divergence | 0.006581 | 0.004405 |
+| KeywordRate matches, baseline → trial | 8/8 → 8/8 | 8/8 → 7/8 |
+
+### Reproduce the comparison
+
+Use the pinned local HF snapshot and the cached dataset revisions above.
+After installing the MLX extra, run from the project root. Choose a new
+destination for the converted checkpoint. The benchmark uses temporary
+study and adapter directories.
+
+```sh
+export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 PYTHONHASHSEED=0
+revision=851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a
+base="$HOME/.cache/huggingface/hub/models--Qwen--Qwen3.5-4B/snapshots/$revision"
+mlx_path=./models/qwen3.5-4b-mlx-g64
+.venv/bin/python -m mlx_lm convert --hf-path "$base" --mlx-path "$mlx_path" \
+  --dtype bfloat16 -q --q-bits 4 --q-group-size 64 --q-mode affine
+bench() { PYTHONPATH="$PWD/src" .venv/bin/python tests/benchmark_mlx.py "$@"; }
+bench mlx "$mlx_path" --short
+bench torch "$base" --short
+bench mlx "$mlx_path"
+bench torch "$base"
+```
+
+[`benchmark_mlx.py`](../tests/benchmark_mlx.py) times Heretic's `run()`
+from model construction through `save_adapter`, synchronizing at stage
+boundaries. Generation prefill includes chat formatting and runs through
+the first Torch forward or MLX-LM's transition to generation (first sample
+queued and synchronized). Decode includes the remaining generation and text
+conversion. The split is approximate; there are no per-token barriers.
+Peak memory is Darwin's process-lifetime `ri_lifetime_max_phys_footprint`
+read at export, including startup, not the sum of RSS and GPU counters on
+unified memory. Compare input hashes, lengths and trial parameters before
+comparing times. Each full run checks finite, changed logits and adapter
+reload against the evaluated trial (`atol=1e-4`, `rtol=0`).

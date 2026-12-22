@@ -39,7 +39,7 @@ from mlx import nn
 from mlx.utils import tree_flatten
 from mlx_lm import load
 from mlx_lm.generate import batch_generate, stream_generate
-from mlx_lm.models.base import create_attention_mask
+from mlx_lm.models.base import create_attention_mask, create_ssm_mask
 from mlx_lm.models.switch_layers import QuantizedSwitchLinear, SwitchLinear
 from mlx_lm.tuner.lora import LoRALinear, LoRASwitchLinear
 from mlx_lm.utils import get_total_parameters
@@ -601,57 +601,29 @@ class MlxModel(ModelRuntime, ModifierRuntime):
             )
         return base
 
-    def _lm_head(self, hidden: mx.array) -> mx.array:
-        if getattr(self.model.args, "tie_word_embeddings", False):
-            return self._inner_model().embed_tokens.as_linear(hidden)
-        return self.model.lm_head(hidden)
-
-    def _prefill(self, prompts: list[Prompt]) -> tuple[mx.array, list[mx.array]]:
-        """Run one forward pass; return last-token logits and residual entries.
-
-        Entries mirror transformers 5.x ``output_hidden_states``: the embedding
-        output, the pre-norm outputs of all but the last layer, and the
-        final-normed output of the last layer, each gathered at the last real
-        prompt token. Prompts are right-padded, so real tokens come first and
-        causal attention never sees the padding.
-        """
+    def _prefill_inputs(
+        self, prompts: list[Prompt]
+    ) -> tuple[mx.array, mx.array, mx.array]:
+        """Right-pad prompts and index the last real token of each row."""
         prompt_ids = self._build_prompt_ids(prompts)
         lengths = [len(ids) for ids in prompt_ids]
         pad_id = self._hf_tokenizer.pad_token_id
         assert pad_id is not None
         max_length = max(lengths)
         padded = [ids + [pad_id] * (max_length - len(ids)) for ids in prompt_ids]
-        input_ids = mx.array(padded)
-
-        base = self._inner_model()
-        embedding = base.embed_tokens(input_ids)
-        h = embedding
-        mask = create_attention_mask(h, None)
-
-        layer_outputs: list[mx.array] = []
-        for layer in base.layers:
-            h = layer(h, mask, None)
-            layer_outputs.append(h)
-        final = base.norm(h)
-
-        idx = mx.array([length - 1 for length in lengths])
-        rows = mx.arange(len(lengths))
-
-        def gather(tensor: mx.array) -> mx.array:
-            return tensor[rows, idx]
-
-        entries = [gather(embedding)]
-        entries.extend(gather(t) for t in layer_outputs[:-1])
-        # transformers 5.x replaces the last pre-norm output with the model output.
-        entries.append(gather(final))
-
-        logits = self._lm_head(gather(final))
-        mx.eval(logits)
-        mx.eval(entries)
-        return logits, entries
+        return mx.array(padded), mx.arange(len(lengths)), mx.array(lengths) - 1
 
     def get_logits(self, prompts: list[Prompt]) -> Tensor:
-        logits, _ = self._prefill(prompts)
+        inputs, rows, last = self._prefill_inputs(prompts)
+        base = self._inner_model()
+        hidden = base(inputs)[rows, last]
+        # Qwen3.5 exposes the decoder as .model, but the head and tying
+        # configuration belong to its text-only language_model.
+        lm = getattr(self.model, "language_model", self.model)
+        if getattr(lm.args, "tie_word_embeddings", False):
+            logits = base.embed_tokens.as_linear(hidden)
+        else:
+            logits = lm.lm_head(hidden)
         # Boundary: compact float32 tensor of shape [prompt, vocab] on CPU.
         return torch.from_numpy(np.array(logits.astype(mx.float32)))
 
@@ -672,7 +644,19 @@ class MlxModel(ModelRuntime, ModifierRuntime):
         semantics as the Torch runtime; the compact tensor crosses the boundary
         before any masking.
         """
-        _, entries = self._prefill(prompts)
+        inputs, rows, last = self._prefill_inputs(prompts)
+        base = self._inner_model()
+        h = base.embed_tokens(inputs)
+        attention_mask = create_attention_mask(h)
+        ssm_mask = create_ssm_mask(h)
+        entries = []
+        for layer in base.layers:
+            entries.append(h[rows, last])
+            # Hybrid decoders use an SSM mask, not "causal", on linear layers.
+            mask = ssm_mask if getattr(layer, "is_linear", False) else attention_mask
+            h = layer(h, mask, None)
+        # Transformers replaces the final pre-norm state with the model output.
+        entries.append(base.norm(h)[rows, last])
         residuals = torch.from_numpy(
             np.array(mx.stack(entries, axis=1).astype(mx.float32))
         )
@@ -738,17 +722,8 @@ class MlxModel(ModelRuntime, ModifierRuntime):
         if not prompts:
             raise ValueError("prompts must not be empty")
 
-        prompt_ids = self._build_prompt_ids(prompts)
-        lengths = [len(ids) for ids in prompt_ids]
-        pad_id = self._hf_tokenizer.pad_token_id
-        assert pad_id is not None
-        max_length = max(lengths)
-        padded = [ids + [pad_id] * (max_length - len(ids)) for ids in prompt_ids]
-        input_ids = mx.array(padded)
-
-        batch_size = len(lengths)
-        rows = mx.arange(batch_size)
-        last_idx = mx.array([length - 1 for length in lengths])
+        input_ids, rows, last_idx = self._prefill_inputs(prompts)
+        batch_size, max_length = input_ids.shape
 
         base = self._inner_model()
         layers = list(base.layers)
@@ -817,10 +792,8 @@ class MlxModel(ModelRuntime, ModifierRuntime):
                         )
                         component_offsets[component] = offset + module.num_experts
 
-            h = base.embed_tokens(input_ids)
-            mask = create_attention_mask(h, None)
-            for layer in layers:
-                h = layer(h, mask, None)
+            # Let the native decoder select the mask for each layer.
+            base(input_ids)
 
             # Materialize only the compact last-token slices before detaching wrappers.
             to_eval: list[mx.array] = []

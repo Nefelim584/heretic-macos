@@ -8,6 +8,7 @@ The reference values come from the Torch stack loaded from the same tiny
 checkpoint, so the tests verify framework parity rather than absolute outputs.
 """
 
+import json
 from pathlib import Path
 from typing import cast
 
@@ -19,8 +20,10 @@ pytest.importorskip("mlx_lm")
 if not mx.metal.is_available():
     pytest.skip("MLX Metal GPU is not available", allow_module_level=True)
 
-from mlx_fixtures import PROMPTS, build_tiny_qwen2, torch_reference
+from mlx_fixtures import PROMPTS, build_tiny_qwen2, make_tokenizer, torch_reference
 from mlx_lm.generate import batch_generate
+from mlx_lm.models import qwen3_5
+from mlx_lm.utils import save_model
 
 from heretic.runtimes.mlx import MlxModel
 
@@ -160,3 +163,55 @@ def test_residuals_are_padding_independent(mlx_model: MlxModel) -> None:
     winsorized = mlx_model.get_residuals(PROMPTS, winsorization_quantile=0.9)
     assert winsorized.shape == batched.shape
     assert torch.isfinite(winsorized).all()
+
+
+@pytest.mark.parametrize("tied", [True, False])
+def test_hybrid_text_prefill_matches_native_decoder(tmp_path: Path, tied: bool) -> None:
+    # One GatedDeltaNet layer and one full-attention layer. The top-level
+    # Qwen3.5 wrapper owns neither the tying flag nor the output head.
+    config = {
+        "model_type": "qwen3_5",
+        "text_config": {
+            "vocab_size": 512,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "full_attention_interval": 2,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 32,
+            "linear_num_key_heads": 1,
+            "linear_num_value_heads": 2,
+            "linear_key_head_dim": 64,
+            "linear_value_head_dim": 64,
+            "tie_word_embeddings": tied,
+        },
+    }
+    mx.random.seed(12345)
+    save_model(tmp_path, qwen3_5.Model(qwen3_5.ModelArgs.from_dict(config)))
+    (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    make_tokenizer().save_pretrained(tmp_path)
+
+    model = MlxModel(str(tmp_path))
+    logits = model.get_logits(PROMPTS)
+    residuals = model.get_residuals(PROMPTS)
+    io = model.get_module_io(PROMPTS)
+    for row, tokens in enumerate(model._build_prompt_ids(PROMPTS)):
+        inputs = mx.array([tokens])
+        expected = model.model(inputs)[0, -1]
+        torch.testing.assert_close(
+            logits[row], torch.tensor(expected.tolist()), atol=1e-4, rtol=1e-4
+        )
+        final = model.model.model(inputs)[0, -1]
+        torch.testing.assert_close(
+            residuals[row, -1], torch.tensor(final.tolist()), atol=1e-4, rtol=1e-4
+        )
+        embedding = model.model.model.embed_tokens(inputs)[0, -1]
+        # Both captured projections contribute to the first residual update.
+        update = io[0]["attn.o_proj"][0][1][row] + io[0]["mlp.down_proj"][0][1][row]
+        torch.testing.assert_close(
+            residuals[row, 1],
+            torch.tensor(embedding.tolist()) + update,
+            atol=1e-4,
+            rtol=1e-4,
+        )

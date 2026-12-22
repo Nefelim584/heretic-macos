@@ -102,6 +102,7 @@ include = [
     "tests/mlx_fixtures.py",
     "tests/test_mlx_*.py",
     "tests/run_mlx_tests.py",
+    "tests/benchmark_mlx.py",
 ]
 
 [tool.ty.overrides.rules]
