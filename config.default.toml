@@ -1,6 +1,10 @@
 # Rename this file to config.toml, place it in the working directory
 # that you run Heretic from, and edit the configuration to your liking.
 
+# Execution runtime: "torch" (default, PyTorch/Transformers/PEFT) or
+# "mlx" (opt-in Apple Silicon MLX runtime; see config.mlx.toml and docs/mlx.md).
+runtime = "torch"
+
 # List of PyTorch dtypes to try when loading model tensors.
 # If loading with a dtype fails, the next dtype in the list will be tried.
 #

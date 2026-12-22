@@ -1,0 +1,35 @@
+# macOS / Apple Silicon (MLX) example configuration.
+#
+# Rename this file to config.toml (or pass HERETIC_CONFIG_FILE=config.mlx.toml)
+# and supply an explicit MLX-compatible checkpoint on the command line or via
+# `model` below.
+#
+# Requirements:
+#   * Apple Silicon Mac (arm64 Python 3.11+)
+#   * Metal GPU access (virtualized macOS VMs without Metal are not supported)
+#   * Optional [mlx] extra installed: `uv sync --extra mlx`
+#
+# Important:
+#   * Heretic NEVER selects MLX automatically, NEVER converts a Hugging Face
+#     checkpoint on the fly, and NEVER falls back to Torch on error.
+#   * Pass a pre-converted 4-bit MLX checkpoint (for example an mlx-community
+#     4-bit repo, or convert explicitly with mlx-lm):
+#       mlx_lm.convert --hf-path <repo> --mlx-path <local_dir> -q --q-bits 4 --q-group-size 64
+#   * See docs/mlx.md for model, plugin, and export format constraints.
+
+runtime = "mlx"
+
+# Quantization comes from the MLX checkpoint itself; bitsandbytes quantization
+# (`bnb_4bit`) is Torch-only and rejected when runtime = "mlx".
+quantization = "none"
+
+# Keep compact Torch-boundary analysis tensors on CPU.
+offload_outputs_to_cpu = true
+
+# Optional: pin a specific Hugging Face revision for reproducibility.
+# model = "mlx-community/Qwen3-4B-4bit"
+# model_commit = "<commit-sha>"
+
+# Supported built-in scorers: KLDivergence, KeywordRate, ResponseLength,
+# BERTClassifier. BenchmarkScore (lm-eval) requires runtime = "torch".
+# Supported built-in modifiers: ARA, Abliteration.

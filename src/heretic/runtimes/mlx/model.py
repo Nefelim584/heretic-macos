@@ -23,7 +23,9 @@ runtime includes them only in ``skip_special_tokens=False`` decoding.
 from __future__ import annotations
 
 import json
+import re
 import shutil
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,26 +34,77 @@ from typing import Any, cast
 import mlx.core as mx
 import numpy as np
 import torch
+from huggingface_hub import HfApi, snapshot_download
 from mlx import nn
 from mlx.utils import tree_flatten
 from mlx_lm import load
-from mlx_lm.generate import batch_generate
+from mlx_lm.generate import batch_generate, stream_generate
 from mlx_lm.models.base import create_attention_mask
 from mlx_lm.models.switch_layers import QuantizedSwitchLinear, SwitchLinear
 from mlx_lm.tuner.lora import LoRALinear, LoRASwitchLinear
+from mlx_lm.utils import get_total_parameters
 from torch import Generator, Tensor
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
 from ...abliteration_math import compute_abliteration_factors
 from ...ara_math import optimize_ara_factors
 from ...backends import CpuBackend, accumulate_residual_sum
-from ...runtime import ModuleIO
+from ...config import Settings
+from ...runtime import ModelRuntime, ModifierRuntime, ModuleIO
 from ...utils import (
     Prompt,
     batchify,
     chat_template_supports_system_role,
     strftime_fixed_date,
 )
+
+_SIZE_UNIT_MULTIPLIERS: dict[str, int] = {
+    "": 1,
+    "B": 1,
+    "KB": 1000,
+    "KIB": 1024,
+    "MB": 1000**2,
+    "MIB": 1024**2,
+    "GB": 1000**3,
+    "GIB": 1024**3,
+    "TB": 1000**4,
+    "TIB": 1024**4,
+}
+
+
+def _parse_max_shard_size_bytes(max_shard_size: int | str) -> int:
+    """Parse ``max_shard_size`` (bytes or string like ``"5GB"``) into positive bytes."""
+    if isinstance(max_shard_size, int):
+        if max_shard_size <= 0:
+            raise ValueError(f"max_shard_size must be positive, got {max_shard_size}")
+        return max_shard_size
+
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([A-Za-z]*)\s*", max_shard_size)
+    if match is None:
+        raise ValueError(f"Invalid max_shard_size: {max_shard_size!r}")
+    amount = float(match.group(1))
+    unit = match.group(2).upper()
+    if unit not in _SIZE_UNIT_MULTIPLIERS:
+        raise ValueError(f"Unsupported max_shard_size unit in {max_shard_size!r}")
+    size_bytes = int(amount * _SIZE_UNIT_MULTIPLIERS[unit])
+    if size_bytes <= 0:
+        raise ValueError(f"max_shard_size must be positive, got {max_shard_size!r}")
+    return size_bytes
+
+
+def _shard_weights(
+    weights: dict[str, mx.array], max_shard_size_bytes: int
+) -> list[dict[str, mx.array]]:
+    shards: list[dict[str, mx.array]] = []
+    shard_size = 0
+    for key, tensor in weights.items():
+        if not shards or shard_size + tensor.nbytes > max_shard_size_bytes:
+            shards.append({})
+            shard_size = 0
+        shards[-1][key] = tensor
+        shard_size += tensor.nbytes
+    return shards
+
 
 # Component name -> candidate attribute paths inside a decoder layer.
 # Mirrors the component names and module ordering (routed experts before
@@ -291,7 +344,7 @@ class _SwitchMLPIOCapture(nn.Module):
         return out
 
 
-class MlxModel:
+class MlxModel(ModelRuntime, ModifierRuntime):
     """A model loaded and executed through MLX with Heretic-compatible semantics."""
 
     def __init__(
@@ -303,13 +356,94 @@ class MlxModel:
         max_response_length: int = 10,
         response_prefix: str | None = None,
         offload_outputs_to_cpu: bool = True,
+        settings: Settings | None = None,
     ) -> None:
+        self._settings = settings
+        self._checkpoint = checkpoint
+        self._revision = revision
+        self._batch_size = batch_size
+        self._max_response_length = max_response_length
+        self._response_prefix = response_prefix
+        self._offload_outputs_to_cpu = offload_outputs_to_cpu
+        self._lora_rank: int | None = None
+        # Torch-boundary math (float64 accumulation, randomized low-rank SVD)
+        # runs on CPU; the same helpers the Torch runtime uses are reused here.
+        self.backend = CpuBackend()
+
+        self._load_checkpoint(self.checkpoint, self.revision)
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> MlxModel:
+        """Instantiate an MLX model bound to a live ``Settings`` object.
+
+        Reading ``batch_size``, ``response_prefix``, ``max_response_length``,
+        ``model``, and ``model_commit`` through ``settings`` keeps the runtime
+        in sync with main's auto-detection and ``evaluate_model`` flows.
+        """
+        return cls(
+            settings.model,
+            revision=settings.model_commit,
+            batch_size=settings.batch_size,
+            max_response_length=settings.max_response_length,
+            response_prefix=settings.response_prefix,
+            offload_outputs_to_cpu=settings.offload_outputs_to_cpu,
+            settings=settings,
+        )
+
+    @property
+    def checkpoint(self) -> str:
+        return self._settings.model if self._settings is not None else self._checkpoint
+
+    @property
+    def revision(self) -> str | None:
+        return (
+            self._settings.model_commit
+            if self._settings is not None
+            else self._revision
+        )
+
+    @property
+    def batch_size(self) -> int:
+        return (
+            self._settings.batch_size
+            if self._settings is not None
+            else self._batch_size
+        )
+
+    @property
+    def max_response_length(self) -> int:
+        return (
+            self._settings.max_response_length
+            if self._settings is not None
+            else self._max_response_length
+        )
+
+    @property
+    def response_prefix(self) -> str | None:
+        return (
+            self._settings.response_prefix
+            if self._settings is not None
+            else self._response_prefix
+        )
+
+    @property
+    def offload_outputs_to_cpu(self) -> bool:
+        return (
+            self._settings.offload_outputs_to_cpu
+            if self._settings is not None
+            else self._offload_outputs_to_cpu
+        )
+
+    def _load_checkpoint(self, checkpoint: str, revision: str | None) -> None:
         # Load exactly the requested checkpoint. No implicit conversion and no
         # fallback to a similar model: an unsupported or missing checkpoint is
         # an error the caller must see.
         try:
-            loaded = load(checkpoint, revision=revision)
-            self.model, self.tokenizer = loaded[0], loaded[1]
+            loaded = cast(
+                tuple[Any, Any, dict[str, Any]],
+                load(checkpoint, revision=revision, return_config=True),
+            )
+            self.model, self.tokenizer, self.config = loaded
         except Exception as error:
             raise RuntimeError(
                 f"Could not load MLX checkpoint {checkpoint!r} "
@@ -326,18 +460,6 @@ class MlxModel:
             AutoTokenizer.from_pretrained(checkpoint, revision=revision),
         )
 
-        self.checkpoint = checkpoint
-        self.revision = revision
-        self._lora_rank: int | None = None
-        # Torch-boundary math (float64 accumulation, randomized low-rank SVD)
-        # runs on CPU; the same helpers the Torch runtime uses are reused here.
-        self.backend = CpuBackend()
-
-        self.batch_size = batch_size
-        self.max_response_length = max_response_length
-        self.response_prefix = response_prefix
-        self.offload_outputs_to_cpu = offload_outputs_to_cpu
-
         # Fallback for tokenizers that don't declare a special pad token.
         if self._hf_tokenizer.pad_token is None:
             self._hf_tokenizer.pad_token = self._hf_tokenizer.eos_token
@@ -345,6 +467,25 @@ class MlxModel:
         self.supports_system_role = chat_template_supports_system_role(
             self._hf_tokenizer
         )
+        self.quantization_config: dict[str, Any] | None = self.config.get(
+            "quantization"
+        ) or self.config.get("quantization_config")
+        self.is_quantized = self.quantization_config is not None
+
+    def checkpoint_metadata(self) -> dict[str, Any]:
+        """Return checkpoint revision, quantization, and conversion metadata for reproduce.json."""
+        metadata: dict[str, Any] = {}
+        if self.revision is not None:
+            metadata["revision"] = self.revision
+        if self.quantization_config is not None:
+            metadata["quantization"] = dict(self.quantization_config)
+        dtype = self.config.get("dtype") or self.config.get("torch_dtype")
+        if dtype is not None:
+            metadata["dtype"] = dtype
+        conversion = self.config.get("conversion")
+        if isinstance(conversion, dict) and conversion:
+            metadata["conversion"] = dict(conversion)
+        return metadata
 
     # --- prompt construction ---------------------------------------------
 
@@ -932,6 +1073,13 @@ class MlxModel:
         lora_B: Tensor,
     ) -> None:
         """Write PEFT-oriented ``(r, in)`` and ``(out, r)`` factors into MLX."""
+        if self._lora_rank is not None and (
+            lora_A.shape[0] != self._lora_rank or lora_B.shape[1] != self._lora_rank
+        ):
+            raise ValueError(
+                f"LoRA factor rank mismatch: adapter rank is {self._lora_rank}, "
+                f"got lora_A={tuple(lora_A.shape)}, lora_B={tuple(lora_B.shape)}."
+            )
         dtype = _linear_compute_dtype(adapter.linear)
         if expert_index is None:
             adapter.lora_a = mx.array(
@@ -1055,19 +1203,38 @@ class MlxModel:
 
     def reset_model(self) -> bool:
         """Reload the checkpoint, discarding all adapter state."""
-        loaded = load(self.checkpoint, revision=self.revision)
-        self.model, self.tokenizer = loaded[0], loaded[1]
+        self._load_checkpoint(self.checkpoint, self.revision)
         self._lora_rank = None
+        mx.clear_cache()
         return False
 
+    def _resolve_source_dir(self) -> Path:
+        local = Path(self.checkpoint)
+        if local.is_dir():
+            return local
+        return Path(
+            snapshot_download(
+                self.checkpoint,
+                revision=self.revision,
+                local_files_only=True,
+            )
+        )
+
     def _fuse_lora(self) -> None:
+        # Fuse and materialize one projection at a time so quantized checkpoints
+        # dequantize, add delta, and re-quantize with bounded single-projection
+        # peak memory instead of building a lazy graph across all layers.
         for layer in self.get_layers():
             for _, path, module in self._iter_layer_projections(layer):
                 if isinstance(module, (LoRALinear, LoRASwitchLinear)):
-                    self._replace_module(layer, path, module.fuse())
+                    fused = module.fuse()
+                    mx.eval(fused.parameters())
+                    self._replace_module(layer, path, fused)
+            mx.clear_cache()
 
-    def save_adapter(self, directory: str) -> None:
-        """Save the adapter in the format ``mlx_lm.tuner.utils.load_adapters`` expects."""
+    def save_adapter(self, directory: str, max_shard_size: int | str = "5GB") -> None:
+        """Save the adapter in the format ``mlx_lm.load(..., adapter_path=...)`` expects."""
+        _ = max_shard_size
         if self._lora_rank is None:
             raise RuntimeError("Call apply_lora() before saving an adapter.")
         target = Path(directory)
@@ -1093,9 +1260,11 @@ class MlxModel:
                 "keys": keys,
             },
         }
+        # Flatten the outer model so keys carry the ``model.`` prefix expected
+        # by ``mlx_lm.load(checkpoint, adapter_path=...)`` and ``load_adapters(model, ...)``.
         weights = {
             name: weight
-            for name, weight in tree_flatten(inner.parameters())
+            for name, weight in tree_flatten(self.model.parameters())
             if name.rsplit(".", 1)[-1] in {"lora_a", "lora_b"}
         }
         if not weights:
@@ -1107,32 +1276,111 @@ class MlxModel:
         )
         (target / "adapter_config.json").write_text(json.dumps(config, indent=2) + "\n")
 
-    def save_merged(self, directory: str) -> None:
+    def save_merged(self, directory: str, max_shard_size: int | str = "5GB") -> None:
         """Fuse the adapter into the weights and save a loadable MLX checkpoint.
 
-        Currently requires a local checkpoint directory (Hub export is handled
-        by the later export phase).
+        For quantized MLX checkpoints, ``LoRALinear.fuse(dequantize=False)``
+        dequantizes each projection, adds the LoRA delta, and re-quantizes back
+        to the checkpoint's quantization settings, so the exported checkpoint
+        remains quantized and reloads natively in MLX-LM.
         """
-        source = Path(self.checkpoint)
-        if not source.is_dir():
-            raise RuntimeError(
-                "save_merged currently requires a local checkpoint directory, "
-                f"got {self.checkpoint!r}."
-            )
+        source = self._resolve_source_dir()
         target = Path(directory)
         target.mkdir(parents=True, exist_ok=True)
 
         self._fuse_lora()
-        self.model.save_weights(str(target / "model.safetensors"))
 
-        # Copy everything except the weight shards: config, tokenizer, chat
-        # template, etc.
+        max_shard_bytes = _parse_max_shard_size_bytes(max_shard_size)
+        weights = cast(dict[str, mx.array], dict(tree_flatten(self.model.parameters())))
+        total_size = sum(tensor.nbytes for tensor in weights.values())
+        shards = _shard_weights(weights, max_shard_bytes)
+        shard_count = len(shards)
+        shard_format = (
+            "model-{:05d}-of-{:05d}.safetensors"
+            if shard_count > 1
+            else "model.safetensors"
+        )
+        index_data: dict[str, Any] = {
+            "metadata": {
+                "total_size": total_size,
+                "total_parameters": get_total_parameters(self.model),
+            },
+            "weight_map": {},
+        }
+        weights.clear()
+
+        for shard_idx, shard in enumerate(shards):
+            shard_name = shard_format.format(shard_idx + 1, shard_count)
+            mx.save_safetensors(
+                str(target / shard_name),
+                shard,
+                metadata={"format": "mlx"},
+            )
+            for weight_name in shard:
+                index_data["weight_map"][weight_name] = shard_name
+
+        index_data["weight_map"] = {
+            k: index_data["weight_map"][k] for k in sorted(index_data["weight_map"])
+        }
+        (target / "model.safetensors.index.json").write_text(
+            json.dumps(index_data, indent=4) + "\n"
+        )
+
+        # Copy non-weight checkpoint metadata: config, tokenizer, chat template, etc.
         for file in source.iterdir():
             if not file.is_file():
                 continue
-            if file.name.startswith("model.safetensors") or file.name == "README.md":
+            if (
+                file.name.endswith(".safetensors")
+                or file.name.endswith(".safetensors.index.json")
+                or file.name.endswith(".npz")
+                or file.name == "README.md"
+            ):
                 continue
             shutil.copy2(file, target / file.name)
+
+    def push_adapter(
+        self,
+        repo_id: str,
+        *,
+        private: bool,
+        max_shard_size: int | str = "5GB",
+        token: str,
+    ) -> None:
+        api = HfApi(token=token)
+        api.create_repo(repo_id=repo_id, private=private, exist_ok=True)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self.save_adapter(tmpdir, max_shard_size=max_shard_size)
+            api.upload_folder(folder_path=tmpdir, repo_id=repo_id)
+
+    def push_merged(
+        self,
+        repo_id: str,
+        *,
+        private: bool,
+        max_shard_size: int | str = "5GB",
+        token: str,
+    ) -> None:
+        api = HfApi(token=token)
+        api.create_repo(repo_id=repo_id, private=private, exist_ok=True)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            self.save_merged(tmpdir, max_shard_size=max_shard_size)
+            api.upload_folder(folder_path=tmpdir, repo_id=repo_id)
+
+    def stream_chat_response(self, chat: list[dict[str, str]]) -> str:
+        messages = self._apply_system_role(chat)
+        prompt = self._render_chat(messages)
+        chunks: list[str] = []
+        for response in stream_generate(
+            self.model,
+            self.tokenizer,
+            prompt=prompt,
+            max_tokens=4096,
+        ):
+            print(response.text, end="", flush=True)
+            chunks.append(response.text)
+        print()
+        return "".join(chunks)
 
     # --- tokenizer helpers (mirror the ModelRuntime surface) --------------
 

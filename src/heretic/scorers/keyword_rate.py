@@ -90,6 +90,7 @@ class KeywordRate(Scorer):
     """
 
     settings: Settings
+    supported_runtimes = ("torch", "mlx")
 
     @property
     def reproducible(self) -> bool:

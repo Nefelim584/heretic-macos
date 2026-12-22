@@ -13,8 +13,10 @@ import optuna
 import pytest
 import torch
 
-pytest.importorskip("mlx")
+mx = pytest.importorskip("mlx.core")
 pytest.importorskip("mlx_lm")
+if not mx.metal.is_available():
+    pytest.skip("MLX Metal GPU is not available", allow_module_level=True)
 
 from mlx_fixtures import PROMPTS, build_tiny_qwen2
 from mlx_lm.tuner.utils import load_adapters
@@ -274,6 +276,6 @@ def test_abliteration_trial_end_to_end(
     model.save_adapter(str(adapter_dir))
 
     fresh = make_model(paths)
-    load_adapters(fresh._inner_model(), str(adapter_dir))
+    load_adapters(fresh.model, str(adapter_dir))
     reloaded = fresh.get_logits(PROMPTS)
     assert torch.allclose(modified, reloaded, atol=1e-4)

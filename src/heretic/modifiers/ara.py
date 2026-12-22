@@ -131,6 +131,7 @@ def ara_loss(
 
 class ARA(Modifier[Parameters]):
     settings: Settings
+    supported_runtimes = ("torch", "mlx")
 
     @property
     def reproducible(self) -> bool:

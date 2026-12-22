@@ -1,8 +1,10 @@
 # Running Heretic on macOS (Apple Silicon / Metal)
 
-Heretic uses PyTorch's Metal Performance Shaders (MPS) backend for local GPU
-acceleration on Apple Silicon. This page covers the supported setup and the
-most common failure modes.
+Heretic uses PyTorch's Metal Performance Shaders (MPS) backend by default for
+local GPU acceleration on Apple Silicon. An opt-in MLX runtime (`runtime = "mlx"`)
+is also available for pre-quantized MLX checkpoints — see [`docs/mlx.md`](mlx.md)
+and [`config.mlx.toml`](../config.mlx.toml). This page covers the default
+PyTorch/MPS setup and the most common failure modes.
 
 ## Requirements
 

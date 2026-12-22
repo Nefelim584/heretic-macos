@@ -28,6 +28,11 @@ from pydantic_settings import (
 # exclude=True set in their field definitions if appropriate.
 
 
+class RuntimeKind(str, Enum):
+    TORCH = "torch"
+    MLX = "mlx"
+
+
 class QuantizationMethod(str, Enum):
     NONE = "none"
     BNB_4BIT = "bnb_4bit"
@@ -206,6 +211,17 @@ class Settings(BaseSettings):
     model_commit: str | None = Field(
         default=None,
         description="Hugging Face commit hash of the model.",
+    )
+
+    runtime: RuntimeKind = Field(
+        default=RuntimeKind.TORCH,
+        description=(
+            "Execution runtime for loading and modifying the model. Options: "
+            '"torch" (default, PyTorch/Transformers/PEFT), '
+            '"mlx" (opt-in Apple Silicon MLX runtime; requires the [mlx] extra '
+            "and an explicit MLX-compatible checkpoint, with no auto-selection, "
+            "implicit conversion, or fallback to Torch)."
+        ),
     )
 
     evaluate_model: str | None = Field(

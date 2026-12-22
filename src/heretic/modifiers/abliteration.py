@@ -132,6 +132,7 @@ class Settings(BaseModel):
 
 class Abliteration(Modifier[Parameters]):
     settings: Settings
+    supported_runtimes = ("torch", "mlx")
 
     @property
     def reproducible(self) -> bool:

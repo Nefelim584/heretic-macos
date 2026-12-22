@@ -8,7 +8,6 @@ from optuna.study import StudyDirection
 from pydantic import BaseModel
 
 from .config import DatasetSpecification, ScorerConfig, Settings
-from .model import Model
 from .plugin import Context, is_builtin_plugin, load_plugin
 from .scorer import Score, Scorer
 from .utils import parse_study_direction, print
@@ -29,9 +28,9 @@ class Evaluator:
     """
 
     settings: Settings
-    model: Model
+    model: Any
 
-    def __init__(self, settings: Settings, model: Model):
+    def __init__(self, settings: Settings, model: Any):
         self.settings = settings
         self.model = model
         self._scorer_entries: list[ScorerEntry] = []

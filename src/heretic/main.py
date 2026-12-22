@@ -90,6 +90,7 @@ from .config import (
     DatasetSpecification,
     ExportStrategy,
     QuantizationMethod,
+    RuntimeKind,
 )
 from .evaluator import Evaluator
 from .model import Model, get_model_class
@@ -100,6 +101,7 @@ from .reproduce import (
     collect_reproducibles,
     load_reproduction_information,
 )
+from .runtimes import validate_mlx_preflight
 from .system import empty_cache, get_accelerator_info
 from .utils import (
     ask_if_unset,
@@ -119,7 +121,7 @@ from .utils import (
 
 def obtain_export_strategy(
     settings: Settings,
-    model: Model,
+    model: Any,
 ) -> ExportStrategy | None:
     """
     Gets the export strategy from settings or prompts the user.
@@ -128,7 +130,8 @@ def obtain_export_strategy(
     """
 
     if (
-        settings.quantization == QuantizationMethod.BNB_4BIT
+        isinstance(model, Model)
+        and settings.quantization == QuantizationMethod.BNB_4BIT
         and settings.export_strategy is None
     ):
         print()
@@ -173,6 +176,18 @@ def obtain_export_strategy(
             )
 
         print()
+    elif (
+        not isinstance(model, Model)
+        and getattr(model, "is_quantized", False)
+        and settings.export_strategy is None
+    ):
+        print()
+        print(
+            "The MLX checkpoint is quantized. Merging fuses one projection at a time "
+            "(dequantize -> add LoRA delta -> re-quantize), keeping the exported "
+            "MLX checkpoint quantized."
+        )
+        print()
 
     return ask_if_unset(
         settings.export_strategy,
@@ -183,7 +198,10 @@ def obtain_export_strategy(
                     title="Merge the LoRA and export the full model"
                     + (
                         ""
-                        if settings.quantization == QuantizationMethod.NONE
+                        if (
+                            not isinstance(model, Model)
+                            or settings.quantization == QuantizationMethod.NONE
+                        )
                         else " (requires sufficient RAM)"
                     ),
                     value=ExportStrategy.MERGE,
@@ -284,7 +302,8 @@ def run():
     # only around randomized operations that require it (see Backend.seed).
     transformers.set_seed(settings.seed)
 
-    print(get_accelerator_info())
+    if settings.runtime == RuntimeKind.TORCH:
+        print(get_accelerator_info())
 
     if settings.print_debug_information:
         print()
@@ -426,12 +445,41 @@ def run():
             backend = JournalFileBackend(study_checkpoint_file, lock_obj=lock_obj)
             storage = JournalStorage(backend)
 
-    model = Model(settings)
+    model: Any
+    if settings.runtime == RuntimeKind.MLX:
+        mlx_device = validate_mlx_preflight(settings)
+        from .runtimes.mlx import MlxModel
+
+        device_name = mlx_device.get("device_name", "Apple Silicon")
+        working_set_gb = mlx_device.get("max_recommended_working_set_size", 0) / (
+            1024**3
+        )
+        print()
+        print(
+            f"Runtime: [bold]mlx[/] ({device_name}, "
+            f"recommended working set {working_set_gb:.2f} GB)"
+        )
+        print(f"Loading MLX checkpoint [bold]{settings.model}[/]...")
+        model = MlxModel.from_settings(settings)
+        print(f"* Transformer model with [bold]{len(model.get_layers())}[/] layers")
+        if model.quantization_config is not None:
+            print(f"* Quantization: [bold]{model.quantization_config}[/]")
+        print("* Modifiable components:")
+        for component in model.get_modifiable_components():
+            total = sum(
+                len(model.get_layer_modules(i).get(component, []))
+                for i in range(len(model.get_layers()))
+            )
+            print(f"  * [bold]{component}[/]: {total} modules total")
+    else:
+        model = Model(settings)
+
     print()
     print_memory_usage()
 
     if (
-        model.backend.kind == "mps"
+        isinstance(model, Model)
+        and model.backend.kind == "mps"
         and model.residency.all_cpu
         and settings.device_map != "cpu"
     ):
@@ -1033,34 +1081,41 @@ def run():
                 if settings.model_action is None:
                     print()
 
+                action_choices = [
+                    Choice(
+                        title="Save the model to a local folder",
+                        value="save",
+                    ),
+                    Choice(
+                        title="Upload the model to Hugging Face",
+                        value="upload",
+                    ),
+                    Choice(
+                        title="Chat with the model",
+                        value="chat",
+                    ),
+                ]
+                if isinstance(model, Model):
+                    action_choices.append(
+                        Choice(
+                            title="Benchmark the model",
+                            value="benchmark",
+                        )
+                    )
+                action_choices.append(
+                    Choice(
+                        title="Exit program"
+                        if reproduction_mode
+                        else "Return to the trial selection menu",
+                        value="",
+                    )
+                )
+
                 action = ask_if_unset(
                     settings.model_action,
                     questionary.select(
                         f"What do you want to do with the {settings.modified_model_type} model?",
-                        choices=[
-                            Choice(
-                                title="Save the model to a local folder",
-                                value="save",
-                            ),
-                            Choice(
-                                title="Upload the model to Hugging Face",
-                                value="upload",
-                            ),
-                            Choice(
-                                title="Chat with the model",
-                                value="chat",
-                            ),
-                            Choice(
-                                title="Benchmark the model",
-                                value="benchmark",
-                            ),
-                            Choice(
-                                title="Exit program"
-                                if reproduction_mode
-                                else "Return to the trial selection menu",
-                                value="",
-                            ),
-                        ],
+                        choices=action_choices,
                         style=Style([("highlighted", "reverse")]),
                     ),
                 )
@@ -1335,6 +1390,12 @@ def run():
                                 current_export_strategy = settings.export_strategy
                                 settings.export_strategy = strategy
 
+                                get_metadata = getattr(
+                                    model, "checkpoint_metadata", None
+                                )
+                                checkpoint_metadata = (
+                                    get_metadata() if callable(get_metadata) else None
+                                )
                                 try:
                                     upload_reproduce_folder(
                                         repo_id,
@@ -1346,6 +1407,7 @@ def run():
                                         include_system_information=(
                                             reproducibility_information == "full"
                                         ),
+                                        checkpoint_metadata=checkpoint_metadata,
                                     )
                                 finally:
                                     settings.export_strategy = current_export_strategy
@@ -1436,6 +1498,12 @@ def run():
                                     break
 
                         case "benchmark":
+                            if not isinstance(model, Model):
+                                raise TypeError(
+                                    "Benchmarking via lm-eval requires the Torch runtime; "
+                                    f"not supported on {type(model).__name__}."
+                                )
+
                             benchmarks = questionary.checkbox(
                                 "Which benchmarks do you want to run?",
                                 [

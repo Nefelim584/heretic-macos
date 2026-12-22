@@ -48,6 +48,15 @@ dependencies = [
     "transformers[kernels]~=5.18",
 ]
 
+[project.optional-dependencies]
+# Apple Silicon only (Python 3.11+ because mlx-lm requires >=3.11).
+# Environment markers keep `uv sync --all-extras` safe on Linux CI and
+# unsupported Python versions / architectures without pulling MLX.
+mlx = [
+    "mlx>=0.32.2; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.11'",
+    "mlx-lm>=0.32.2; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.11'",
+]
+
 [dependency-groups]
 dev = [
     "pytest>=8.0",

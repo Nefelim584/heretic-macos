@@ -14,10 +14,10 @@ import optuna
 import pytest
 import torch
 
-pytest.importorskip("mlx")
+mx = pytest.importorskip("mlx.core")
 pytest.importorskip("mlx_lm")
-
-import mlx.core as mx
+if not mx.metal.is_available():
+    pytest.skip("MLX Metal GPU is not available", allow_module_level=True)
 from mlx_fixtures import (
     PROMPTS,
     build_tiny_llama_with_bias,
@@ -414,7 +414,7 @@ def test_dense_ara_full_trial_score_reset_and_export(
     adapter_dir = tmp_path / "ara_adapter"
     model.save_adapter(str(adapter_dir))
     fresh = MlxModel(str(qwen_paths[1]), batch_size=2, max_response_length=3)
-    load_adapters(fresh._inner_model(), str(adapter_dir))
+    load_adapters(fresh.model, str(adapter_dir))
     assert torch.allclose(fresh.get_logits(PROMPTS), modified_logits, atol=1e-4)
 
     # Merged export round-trip.

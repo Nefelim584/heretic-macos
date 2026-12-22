@@ -15,7 +15,6 @@ from .config import (
 from .config import (
     Settings as HereticSettings,
 )
-from .model import Model
 from .plugin import Context, Plugin, load_plugin
 from .utils import print
 
@@ -107,7 +106,7 @@ class ModifierEntry:
 
 def load_and_init_modifiers(
     settings: HereticSettings,
-    model: Model,
+    model: Any,
 ) -> list[ModifierEntry]:
     """
     Load and instantiate all configured modifier plugins,

@@ -17,9 +17,12 @@ from .backends import drivers, get_backend
 
 
 def empty_cache():
-    """Clears the backend cache and collects garbage."""
+    """Clears the backend cache (and MLX Metal cache if loaded) and collects garbage."""
 
     get_backend().empty_cache()
+    mlx_core = sys.modules.get("mlx.core")
+    if mlx_core is not None and hasattr(mlx_core, "clear_cache"):
+        mlx_core.clear_cache()
 
 
 def get_nvidia_driver_version() -> str | None:
@@ -259,13 +262,15 @@ def get_package_version(name: str) -> str:
     return version_str.split("+")[0] if "+" in version_str else version_str
 
 
-def get_requirements_dict() -> dict[str, str]:
+def get_requirements_dict(include_mlx: bool = False) -> dict[str, str]:
     """Recursively finds all direct and transitive dependencies of heretic-llm and core libraries."""
 
     # We start with heretic-llm and the core compute libraries.
     # PyTorch is not listed as a dependency in the heretic-llm package
     # because installation is hardware-specific and must be done manually.
     packages_to_check = ["heretic-llm", "torch", "torchaudio", "torchvision"]
+    if include_mlx:
+        packages_to_check.extend(["mlx", "mlx-metal", "mlx-lm"])
 
     visited = set()
     required_packages = set()

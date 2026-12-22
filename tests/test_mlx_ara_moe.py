@@ -15,10 +15,10 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-pytest.importorskip("mlx")
+mx = pytest.importorskip("mlx.core")
 pytest.importorskip("mlx_lm")
-
-import mlx.core as mx
+if not mx.metal.is_available():
+    pytest.skip("MLX Metal GPU is not available", allow_module_level=True)
 from mlx_fixtures import PROMPTS, build_tiny_qwen2_moe, torch_reference
 from mlx_lm.tuner.lora import LoRASwitchLinear
 from mlx_lm.tuner.utils import load_adapters
@@ -436,7 +436,7 @@ def test_moe_ara_full_trial_score_reset_and_export(
     adapter_dir = tmp_path / "moe_ara_adapter"
     model.save_adapter(str(adapter_dir))
     fresh = MlxModel(str(moe_paths[1]), batch_size=2, max_response_length=3)
-    load_adapters(fresh._inner_model(), str(adapter_dir))
+    load_adapters(fresh.model, str(adapter_dir))
     assert torch.allclose(fresh.get_logits(PROMPTS), modified_logits, atol=1e-4)
 
     # Merged export round-trip (covers LoRASwitchLinear.fuse()).

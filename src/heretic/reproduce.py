@@ -23,7 +23,7 @@ from huggingface_hub.utils import (
 from questionary import Choice, Style
 from rich.table import Table
 
-from .config import Settings
+from .config import RuntimeKind, Settings
 from .system import (
     get_accelerator_info_dict,
     get_heretic_version_info,
@@ -154,6 +154,8 @@ def get_package_mismatch_severity(package_name: str) -> MismatchSeverity:
     ]:
         return MismatchSeverity.CRITICAL
     elif package_name in [
+        "mlx",
+        "mlx-lm",
         "torch",
         "transformers",
     ]:
@@ -162,6 +164,7 @@ def get_package_mismatch_severity(package_name: str) -> MismatchSeverity:
         "accelerate",
         "bitsandbytes",
         "kernels",
+        "mlx-metal",
         "optuna",
         "peft",
         "tokenizers",
@@ -291,19 +294,37 @@ def check_environment(
             "Reproduction may or may not produce a byte-for-byte identical model.[/]"
         )
 
-    requirements = get_requirements_dict()
+    env_info = reproduction_information["environment"]
+    # Old Torch manifests do not carry a ``runtime`` field and default to "torch".
+    original_runtime = env_info.get("runtime") or reproduction_information.get(
+        "settings", {}
+    ).get("runtime", RuntimeKind.TORCH.value)
+    include_mlx = original_runtime == RuntimeKind.MLX.value
+
+    requirements = get_requirements_dict(include_mlx=include_mlx)
     requirements["heretic-llm"] = format_version_information(
         asdict(get_heretic_version_info())
     )
     requirements["torch"] = torch.__version__
 
-    original_requirements = reproduction_information["environment"]["requirements"]
+    original_requirements = dict(env_info["requirements"])
     original_requirements["heretic-llm"] = format_version_information(
-        reproduction_information["environment"]["heretic"]
+        env_info["heretic"]
     )
-    original_requirements["torch"] = reproduction_information["environment"][
-        "pytorch_version"
-    ]
+    original_requirements["torch"] = env_info["pytorch_version"]
+
+    if include_mlx:
+        from .runtimes import get_mlx_package_versions
+
+        local_mlx = get_mlx_package_versions()
+        if "mlx" in local_mlx:
+            requirements["mlx"] = local_mlx["mlx"]
+        if "mlx-lm" in local_mlx:
+            requirements["mlx-lm"] = local_mlx["mlx-lm"]
+        if "mlx_version" in env_info:
+            original_requirements["mlx"] = env_info["mlx_version"]
+        if "mlx_lm_version" in env_info:
+            original_requirements["mlx-lm"] = env_info["mlx_lm_version"]
 
     package_names = sorted(requirements.keys() | original_requirements.keys())
 

@@ -31,7 +31,13 @@ from questionary import Question
 from rich.console import Console
 
 from .backends import format_bytes, get_backend
-from .config import DatasetSpecification, Settings, SingleDatasetSpecification
+from .config import (
+    DatasetSpecification,
+    QuantizationMethod,
+    RuntimeKind,
+    Settings,
+    SingleDatasetSpecification,
+)
 from .system import (
     get_accelerator_info_dict,
     get_cpu_info_dict,
@@ -422,11 +428,12 @@ def generate_config_toml(settings: Settings) -> str:
     return tomli_w.dumps(_strip_none_values(settings.model_dump()))
 
 
-def generate_requirements_txt() -> str:
+def generate_requirements_txt(include_mlx: bool = False) -> str:
     """Collects direct project dependencies as a formatted string."""
 
     requirements = [
-        f"{package}=={version}" for package, version in get_requirements_dict().items()
+        f"{package}=={version}"
+        for package, version in get_requirements_dict(include_mlx=include_mlx).items()
     ]
     return "\n".join(requirements) + "\n"
 
@@ -447,12 +454,29 @@ def format_hf_link(
     return link
 
 
+def _build_checkpoint_metadata(
+    settings: Settings,
+    checkpoint_metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    metadata = dict(checkpoint_metadata) if checkpoint_metadata else {}
+    if settings.model_commit is not None and "revision" not in metadata:
+        metadata["revision"] = settings.model_commit
+    if (
+        settings.runtime == RuntimeKind.TORCH
+        and settings.quantization != QuantizationMethod.NONE
+        and "quantization" not in metadata
+    ):
+        metadata["quantization"] = {"method": settings.quantization.value}
+    return metadata
+
+
 def generate_reproduce_readme(
     settings: Settings,
     dataset_specifications: list[DatasetSpecification],
     checkpoint_filename: str,
     trial: Trial | FrozenTrial,
     include_system_information: bool,
+    checkpoint_metadata: dict[str, Any] | None = None,
 ) -> str:
     """Generates the contents of a README.md for the reproduce/ folder."""
 
@@ -585,13 +609,36 @@ def generate_reproduce_readme(
         for score in trial_scores
     )
 
+    resolved_metadata = _build_checkpoint_metadata(settings, checkpoint_metadata)
+    extra_model_lines: list[str] = []
+    if "quantization" in resolved_metadata:
+        extra_model_lines.append(
+            f"- **Quantization:** `{json.dumps(resolved_metadata['quantization'], sort_keys=True)}`"
+        )
+    if "conversion" in resolved_metadata:
+        extra_model_lines.append(
+            f"- **Conversion:** `{json.dumps(resolved_metadata['conversion'], sort_keys=True)}`"
+        )
+    extra_model_block = "\n" + "\n".join(extra_model_lines) if extra_model_lines else ""
+
+    extra_env_lines = [f"- **Runtime:** `{settings.runtime.value}`"]
+    if settings.runtime == RuntimeKind.MLX:
+        from .runtimes import get_mlx_package_versions
+
+        mlx_versions = get_mlx_package_versions()
+        if "mlx" in mlx_versions:
+            extra_env_lines.append(f"- **MLX:** {mlx_versions['mlx']}")
+        if "mlx-lm" in mlx_versions:
+            extra_env_lines.append(f"- **MLX-LM:** {mlx_versions['mlx-lm']}")
+    extra_env_block = "\n" + "\n".join(extra_env_lines)
+
     return f"""# Reproduction guide
 
 This directory contains the necessary information and assets to reproduce the results obtained during this Heretic run.{heterogeneous_warning}{origin_warning}
 
 ## Models
 
-- **Base model:** {format_hf_link(settings.model, settings.model_commit)}
+- **Base model:** {format_hf_link(settings.model, settings.model_commit)}{extra_model_block}
 
 ## Datasets
 
@@ -604,7 +651,7 @@ This directory contains the necessary information and assets to reproduce the re
 
 {system_report}## Environment
 
-- **Heretic:** v{version_info.version}{f" (Origin: {version_info.origin})" if version_info.origin else ""}
+- **Heretic:** v{version_info.version}{f" (Origin: {version_info.origin})" if version_info.origin else ""}{extra_env_block}
 - **PyTorch:** {pytorch_version}
 - **Other dependencies:** See [`requirements.txt`](requirements.txt).
 
@@ -644,30 +691,47 @@ def generate_reproduce_json(
     timestamp: str,
     uploaded_model_hashes: dict[str, str],
     include_system_information: bool,
+    checkpoint_metadata: dict[str, Any] | None = None,
 ) -> str:
     """Generates the contents of a reproduce.json file for the reproduce/ folder."""
 
     version_info = get_heretic_version_info()
+    include_mlx = settings.runtime == RuntimeKind.MLX
 
-    data = {
+    environment: dict[str, Any] = {
+        "runtime": settings.runtime.value,
+        "heretic": {
+            "version": version_info.version,
+            "is_standard_pypi": version_info.is_standard_pypi,
+            "metadata": version_info.metadata,
+        },
+        "pytorch_version": torch.__version__,
+    }
+    if include_mlx:
+        from .runtimes import get_mlx_package_versions
+
+        mlx_versions = get_mlx_package_versions()
+        if "mlx" in mlx_versions:
+            environment["mlx_version"] = mlx_versions["mlx"]
+        if "mlx-lm" in mlx_versions:
+            environment["mlx_lm_version"] = mlx_versions["mlx-lm"]
+
+    environment["requirements"] = get_requirements_dict(include_mlx=include_mlx)
+
+    data: dict[str, Any] = {
         # Version 4: plugin-based schema with generic parameters and scores.
         "version": "4",
         "timestamp": timestamp,
         "system": None,  # Defined here to preserve insertion order.
-        "environment": {
-            "heretic": {
-                "version": version_info.version,
-                "is_standard_pypi": version_info.is_standard_pypi,
-                "metadata": version_info.metadata,
-            },
-            "pytorch_version": torch.__version__,
-            "requirements": get_requirements_dict(),
-        },
+        "environment": environment,
         "settings": settings.model_dump(),
         "parameters": trial.user_attrs["parameters"],
         "scores": trial.user_attrs["scores"],
         "hashes": uploaded_model_hashes,
     }
+    resolved_metadata = _build_checkpoint_metadata(settings, checkpoint_metadata)
+    if resolved_metadata:
+        data["checkpoint"] = resolved_metadata
 
     if include_system_information:
         data["system"] = {
@@ -717,14 +781,17 @@ def create_reproduce_folder(
     trial: Trial | FrozenTrial,
     uploaded_model_hashes: dict[str, str],
     include_system_information: bool,
+    checkpoint_metadata: dict[str, Any] | None = None,
 ):
     reproduce_dir = path / "reproduce"
     reproduce_dir.mkdir(parents=True, exist_ok=True)
 
     checkpoint_filename = Path(checkpoint_path).name
 
-    # Fetch commit hash for the base model.
-    settings.model_commit = huggingface_hub.model_info(settings.model).sha
+    # Fetch exact commit hash for the base model (honoring any pinned revision).
+    settings.model_commit = huggingface_hub.model_info(
+        settings.model, revision=settings.model_commit
+    ).sha
 
     # Strip microseconds and timezone for a clean format.
     timestamp = (
@@ -732,7 +799,7 @@ def create_reproduce_folder(
     )
 
     (reproduce_dir / "requirements.txt").write_text(
-        generate_requirements_txt(),
+        generate_requirements_txt(include_mlx=settings.runtime == RuntimeKind.MLX),
         encoding="utf-8",
     )
 
@@ -754,6 +821,7 @@ def create_reproduce_folder(
             timestamp=timestamp,
             uploaded_model_hashes=uploaded_model_hashes,
             include_system_information=include_system_information,
+            checkpoint_metadata=checkpoint_metadata,
         ),
         encoding="utf-8",
     )
@@ -765,6 +833,7 @@ def create_reproduce_folder(
             checkpoint_filename,
             trial,
             include_system_information=include_system_information,
+            checkpoint_metadata=checkpoint_metadata,
         ),
         encoding="utf-8",
     )
@@ -783,6 +852,7 @@ def upload_reproduce_folder(
     checkpoint_path: str | Path,
     trial: Trial | FrozenTrial,
     include_system_information: bool,
+    checkpoint_metadata: dict[str, Any] | None = None,
 ):
     api = huggingface_hub.HfApi()
     info = api.model_info(repo_id=repo_id, files_metadata=True, token=token)
@@ -812,6 +882,7 @@ def upload_reproduce_folder(
             trial=trial,
             uploaded_model_hashes=uploaded_model_hashes,
             include_system_information=include_system_information,
+            checkpoint_metadata=checkpoint_metadata,
         )
 
         reproduce_dir = tmp_path / "reproduce"

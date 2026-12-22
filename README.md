@@ -58,7 +58,7 @@ Heretic can, depending on the configuration:
 * Reduce sycophancy ([`config.nosyco.toml`](/config.nosyco.toml))
 * Alter emotional alignment ([`config.emotions.toml`](/config.emotions.toml))
 * Shorten response length ([`config.terse.toml`](/config.terse.toml))
-* Run locally on Apple Silicon/Metal ([`config.macos.toml`](/config.macos.toml))
+* Run locally on Apple Silicon/Metal ([`config.macos.toml`](/config.macos.toml), opt-in MLX: [`config.mlx.toml`](/config.mlx.toml))
 
 and many, many other things.
 
@@ -125,9 +125,13 @@ run standard benchmarks on it, or any combination of those actions.
 
 ### macOS (Apple Silicon, Metal/MPS)
 
-Heretic runs locally on Apple Silicon through PyTorch's Metal/MPS backend.
-Start from [`config.macos.toml`](/config.macos.toml) and see
+Heretic runs locally on Apple Silicon through PyTorch's Metal/MPS backend by
+default. Start from [`config.macos.toml`](/config.macos.toml) and see
 [`docs/macos.md`](/docs/macos.md) for troubleshooting.
+
+An opt-in MLX runtime (`runtime = "mlx"`) is also available via the `[mlx]`
+extra for explicit MLX-compatible (especially 4-bit) checkpoints — see
+[`config.mlx.toml`](/config.mlx.toml) and [`docs/mlx.md`](/docs/mlx.md).
 
 Requirements:
 

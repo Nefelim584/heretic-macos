@@ -14,8 +14,10 @@ from typing import cast
 import pytest
 import torch
 
-pytest.importorskip("mlx")
+mx = pytest.importorskip("mlx.core")
 pytest.importorskip("mlx_lm")
+if not mx.metal.is_available():
+    pytest.skip("MLX Metal GPU is not available", allow_module_level=True)
 
 from mlx_fixtures import PROMPTS, build_tiny_qwen2, torch_reference
 from mlx_lm.generate import batch_generate

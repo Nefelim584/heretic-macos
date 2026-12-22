@@ -206,7 +206,11 @@ class Plugin:
     - `settings: <BaseModelSubclass>` type annotation (recommended)
       Heretic will validate the corresponding config table against it and pass
       an instance as `settings`.
+    - `supported_runtimes`: tuple of runtime names this plugin supports
+      (defaults to ``("torch",)``; opt-in MLX plugins include ``"mlx"``).
     """
+
+    supported_runtimes: tuple[str, ...] = ("torch",)
 
     @property
     def reproducible(self) -> bool:
