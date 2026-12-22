@@ -163,6 +163,20 @@ def benchmark(settings: Settings, short: bool) -> None:
     start = end = first = 0.0
     peak = 0
     probe = []
+    memory: dict[str, dict[str, int]] = {}
+    active = 0
+
+    def begin_memory() -> None:
+        nonlocal active
+        active = mx.get_active_memory()
+        mx.reset_peak_memory()
+
+    def end_memory(stage: str) -> None:
+        # A reset with no allocations can report zero, even with live weights.
+        high = max(active, mx.get_peak_memory())
+        stats = memory.setdefault(stage, {"peak_bytes": 0, "increase_bytes": 0})
+        stats["peak_bytes"] = max(stats["peak_bytes"], high)
+        stats["increase_bytes"] = max(stats["increase_bytes"], high - active)
 
     # Instrument the actual CLI, including its journal, reset and restoration.
     # No extra forward passes or token-by-token barriers inside the timed run.
@@ -187,10 +201,17 @@ def benchmark(settings: Settings, short: bool) -> None:
                     blocks.append(defaultdict(float))
                 if stage == "generation":
                     first = 0.0
+                # Evaluation contains KL and generation. Only reset the
+                # process-wide MLX counter on non-overlapping intervals.
+                measure_memory = mlx and stage != "evaluation"
+                if measure_memory:
+                    begin_memory()
                 t = perf_counter()
                 result = original(*args, **kwargs)
                 sync()
                 now = perf_counter()
+                if measure_memory:
+                    end_memory("decode" if stage == "generation" else stage)
                 blocks[-1][stage] += now - t
                 if stage == "load":
                     start = t
@@ -227,6 +248,9 @@ def benchmark(settings: Settings, short: bool) -> None:
             if not first:
                 sync()
                 first = perf_counter()
+                if mlx:
+                    end_memory("prompt")
+                    begin_memory()
 
         if mlx:
             build_ids = mlx_module.MlxModel._build_prompt_ids
@@ -330,6 +354,7 @@ def benchmark(settings: Settings, short: bool) -> None:
                 "wall_s": end - start,
                 "stages_s": timings,
                 "peak_footprint_bytes": peak,
+                **({"mlx_active_memory": memory} if mlx else {}),
                 "input_ids_sha256": hashlib.sha256(
                     json.dumps(inputs).encode()
                 ).hexdigest(),

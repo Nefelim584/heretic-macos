@@ -167,15 +167,15 @@ def test_residuals_are_padding_independent(mlx_model: MlxModel) -> None:
 
 @pytest.mark.parametrize("tied", [True, False])
 def test_hybrid_text_prefill_matches_native_decoder(tmp_path: Path, tied: bool) -> None:
-    # One GatedDeltaNet layer and one full-attention layer. The top-level
-    # Qwen3.5 wrapper owns neither the tying flag nor the output head.
+    # Cross a prefill boundary with alternating GatedDeltaNet/full attention.
+    # The outer Qwen3.5 wrapper owns neither the tying flag nor the head.
     config = {
         "model_type": "qwen3_5",
         "text_config": {
             "vocab_size": 512,
             "hidden_size": 64,
             "intermediate_size": 128,
-            "num_hidden_layers": 2,
+            "num_hidden_layers": 6,
             "full_attention_interval": 2,
             "num_attention_heads": 2,
             "num_key_value_heads": 1,
@@ -192,10 +192,35 @@ def test_hybrid_text_prefill_matches_native_decoder(tmp_path: Path, tied: bool) 
     (tmp_path / "config.json").write_text(json.dumps(config), encoding="utf-8")
     make_tokenizer().save_pretrained(tmp_path)
 
-    model = MlxModel(str(tmp_path))
+    model = MlxModel(str(tmp_path), batch_size=2, max_response_length=3)
+    # Native reference with the same padding, including a partial final batch.
+    base = model.model.model
+    head = base.embed_tokens.as_linear if tied else model.model.language_model.lm_head
+    reference = []
+    for batch in (PROMPTS[:2], PROMPTS[2:]):
+        ids, rows, last = model._prefill_inputs(batch)
+        hidden = base(ids)[rows, last]
+        reference.append(torch.tensor(head(hidden).tolist()))
+
+    native = batch_generate(
+        model.model,
+        model.tokenizer,
+        model._build_prompt_ids(PROMPTS),
+        max_tokens=3,
+        return_token_ids=True,
+    )
+    assert native.token_ids is not None
+    assert model.get_responses(PROMPTS) == [
+        model._hf_tokenizer.decode(ids) for ids in native.token_ids
+    ]
+    assert torch.equal(model.get_logits_batched(PROMPTS), torch.cat(reference))
     logits = model.get_logits(PROMPTS)
     residuals = model.get_residuals(PROMPTS)
     io = model.get_module_io(PROMPTS)
+    assert torch.equal(
+        model.get_residuals_batched(PROMPTS),
+        torch.cat([model.get_residuals(PROMPTS[:2]), model.get_residuals(PROMPTS[2:])]),
+    )
     for row, tokens in enumerate(model._build_prompt_ids(PROMPTS)):
         inputs = mx.array([tokens])
         expected = model.model(inputs)[0, -1]

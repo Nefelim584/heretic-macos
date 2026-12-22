@@ -26,7 +26,8 @@ import json
 import re
 import shutil
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -189,6 +190,69 @@ def _extract_linear_bias(linear: Any, expert_index: int | None = None) -> Tensor
     return torch.from_numpy(np.array(bias.astype(mx.float32)))
 
 
+# Bound the number of layers queued at once, not the number of tokens. Splitting
+# a prompt would change the attention/cache path and can change quantized logits.
+_PREFILL_LAYERS = 4
+
+
+class _PrefillBoundary:
+    """Drain a block's lazy graph without replacing the native decoder loop."""
+
+    def __init__(self, layer: Any, pending: list[mx.array] | None) -> None:
+        self.layer = layer
+        self.pending = pending
+
+    def __getattr__(self, name: str) -> Any:
+        # The decoder reads layer flags to select attention and cache types.
+        return getattr(self.layer, name)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> mx.array:
+        h = self.layer(*args, **kwargs)
+        if h.shape[1] > 1:  # Never synchronize single-token decoding.
+            mx.eval(h, self.pending)
+            if self.pending is not None:
+                self.pending.clear()
+        return h
+
+
+@contextmanager
+def _bounded_prefill(
+    base: Any, pending: list[mx.array] | None = None
+) -> Iterator[None]:
+    """Leave the final block to the caller's evaluation of logits or caches."""
+    layers = getattr(base, "layers", None)
+    if not isinstance(layers, list) or len(layers) <= _PREFILL_LAYERS:
+        yield
+        return
+
+    boundaries = slice(_PREFILL_LAYERS - 1, -1, _PREFILL_LAYERS)
+    originals = layers[boundaries]
+    layers[boundaries] = [_PrefillBoundary(layer, pending) for layer in originals]
+    try:
+        yield
+    finally:
+        layers[boundaries] = originals
+
+
+def _collect_batches(
+    prompts: list[Prompt], batch_size: int, forward: Callable[[list[Prompt]], Tensor]
+) -> Tensor:
+    """Copy each compact batch directly into its final CPU rows."""
+    if not prompts:
+        raise ValueError("prompts must not be empty")
+    if len(prompts) <= batch_size:
+        return forward(prompts)
+
+    first = forward(prompts[:batch_size])
+    output = first.new_empty((len(prompts), *first.shape[1:]))
+    output[:batch_size] = first
+    del first
+    for start in range(batch_size, len(prompts), batch_size):
+        rows = slice(start, start + batch_size)
+        output[rows] = forward(prompts[rows])
+    return output
+
+
 class _DenseIOCapture(nn.Module):
     """Temporary wrapper that captures last-real-token I/O for a dense projection."""
 
@@ -200,6 +264,7 @@ class _DenseIOCapture(nn.Module):
         rows: mx.array,
         last_idx: mx.array,
         sink: list[tuple[mx.array, mx.array]],
+        pending: list[mx.array],
     ) -> None:
         super().__init__()
         self._wrapped = wrapped
@@ -208,6 +273,7 @@ class _DenseIOCapture(nn.Module):
         self._rows = rows
         self._last_idx = last_idx
         self._sink = sink
+        self._pending = pending
 
     def __call__(self, x: mx.array) -> mx.array:
         y = self._wrapped(x)
@@ -228,6 +294,7 @@ class _DenseIOCapture(nn.Module):
                 f"input {x.shape}, output {y.shape}."
             )
         self._sink.append((x_last, y_last))
+        self._pending.extend((x_last, y_last))
         return y
 
 
@@ -277,6 +344,7 @@ class _SwitchMLPIOCapture(nn.Module):
         rows: mx.array,
         last_idx: mx.array,
         sink: list[tuple[mx.array, mx.array, mx.array]],
+        pending: list[mx.array],
     ) -> None:
         super().__init__()
         self._wrapped = wrapped
@@ -286,6 +354,7 @@ class _SwitchMLPIOCapture(nn.Module):
         self._rows = rows
         self._last_idx = last_idx
         self._sink = sink
+        self._pending = pending
 
     def __call__(self, x: mx.array, indices: mx.array) -> mx.array:
         out = self._wrapped(x, indices)
@@ -341,6 +410,7 @@ class _SwitchMLPIOCapture(nn.Module):
             [c[2].reshape(c[2].shape[0], top_k) for c in chunk_sink], axis=0
         )
         self._sink.append((xs, ys, inds))
+        self._pending.extend((xs, ys, inds))
         return out
 
 
@@ -564,13 +634,14 @@ class MlxModel(ModelRuntime, ModifierRuntime):
             return []
 
         prompt_ids = self._build_prompt_ids(prompts)
-        result = batch_generate(
-            self.model,
-            self.tokenizer,
-            prompt_ids,
-            max_tokens=self.max_response_length,
-            return_token_ids=True,
-        )
+        with _bounded_prefill(getattr(self.model, "model", None)):
+            result = batch_generate(
+                self.model,
+                self.tokenizer,
+                prompt_ids,
+                max_tokens=self.max_response_length,
+                return_token_ids=True,
+            )
         token_ids = cast(list[list[int]], result.token_ids)
 
         return [
@@ -621,13 +692,16 @@ class MlxModel(ModelRuntime, ModifierRuntime):
         pad_id = self._hf_tokenizer.pad_token_id
         assert pad_id is not None
         max_length = max(lengths)
-        padded = [ids + [pad_id] * (max_length - len(ids)) for ids in prompt_ids]
-        return mx.array(padded), mx.arange(len(lengths)), mx.array(lengths) - 1
+        for row, length in enumerate(lengths):
+            if length < max_length:
+                prompt_ids[row] = prompt_ids[row] + [pad_id] * (max_length - length)
+        return mx.array(prompt_ids), mx.arange(len(lengths)), mx.array(lengths) - 1
 
     def get_logits(self, prompts: list[Prompt]) -> Tensor:
         inputs, rows, last = self._prefill_inputs(prompts)
         base = self._inner_model()
-        hidden = base(inputs)[rows, last]
+        with _bounded_prefill(base):
+            hidden = base(inputs)[rows, last]
         # Qwen3.5 exposes the decoder as .model, but the head and tying
         # configuration belong to its text-only language_model.
         lm = getattr(self.model, "language_model", self.model)
@@ -636,13 +710,10 @@ class MlxModel(ModelRuntime, ModifierRuntime):
         else:
             logits = lm.lm_head(hidden)
         # Boundary: compact float32 tensor of shape [prompt, vocab] on CPU.
-        return torch.from_numpy(np.array(logits.astype(mx.float32)))
+        return torch.from_numpy(np.asarray(logits.astype(mx.float32)))
 
     def get_logits_batched(self, prompts: list[Prompt]) -> Tensor:
-        return torch.cat(
-            [self.get_logits(batch) for batch in batchify(prompts, self.batch_size)],
-            dim=0,
-        )
+        return _collect_batches(prompts, self.batch_size, self.get_logits)
 
     def get_residuals(
         self,
@@ -661,15 +732,18 @@ class MlxModel(ModelRuntime, ModifierRuntime):
         attention_mask = create_attention_mask(h)
         ssm_mask = create_ssm_mask(h)
         entries = []
-        for layer in base.layers:
+        for i, layer in enumerate(base.layers):
+            if i and i % _PREFILL_LAYERS == 0:
+                # A deferred gather would keep the entire sequence alive.
+                mx.eval(h, entries[-_PREFILL_LAYERS:])
             entries.append(h[rows, last])
             # Hybrid decoders use an SSM mask, not "causal", on linear layers.
             mask = ssm_mask if getattr(layer, "is_linear", False) else attention_mask
             h = layer(h, mask, None)
         # Transformers replaces the final pre-norm state with the model output.
-        entries.append(base.norm(h)[rows, last])
+        entries.append(base.norm(h[rows, last]))
         residuals = torch.from_numpy(
-            np.array(mx.stack(entries, axis=1).astype(mx.float32))
+            np.asarray(mx.stack(entries, axis=1).astype(mx.float32))
         )
 
         if 0 <= winsorization_quantile < 1:
@@ -689,12 +763,10 @@ class MlxModel(ModelRuntime, ModifierRuntime):
         prompts: list[Prompt],
         winsorization_quantile: float = 1.0,
     ) -> Tensor:
-        return torch.cat(
-            [
-                self.get_residuals(batch, winsorization_quantile=winsorization_quantile)
-                for batch in batchify(prompts, self.batch_size)
-            ],
-            dim=0,
+        return _collect_batches(
+            prompts,
+            self.batch_size,
+            lambda batch: self.get_residuals(batch, winsorization_quantile),
         )
 
     def get_residuals_mean(
@@ -744,6 +816,7 @@ class MlxModel(ModelRuntime, ModifierRuntime):
             tuple[int, str, int, list[tuple[mx.array, mx.array, mx.array]]]
         ] = []
         restorations: list[tuple[Any, str, Any]] = []
+        pending: list[mx.array] = []
 
         try:
             for layer_index, layer in enumerate(layers):
@@ -765,6 +838,7 @@ class MlxModel(ModelRuntime, ModifierRuntime):
                                 rows,
                                 last_idx,
                                 sink,
+                                pending,
                             ),
                         )
                         dense_sinks.append((layer_index, component, offset, sink))
@@ -796,6 +870,7 @@ class MlxModel(ModelRuntime, ModifierRuntime):
                                 rows,
                                 last_idx,
                                 switch_sink,
+                                pending,
                             ),
                         )
                         switch_sinks.append(
@@ -803,22 +878,11 @@ class MlxModel(ModelRuntime, ModifierRuntime):
                         )
                         component_offsets[component] = offset + module.num_experts
 
-            # Let the native decoder select the mask for each layer.
-            base(input_ids)
-
-            # Materialize only the compact last-token slices before detaching wrappers.
-            to_eval: list[mx.array] = []
-            for _, _, _, sink in dense_sinks:
-                for x_last, y_last in sink:
-                    to_eval.append(x_last)
-                    to_eval.append(y_last)
-            for _, _, _, switch_sink in switch_sinks:
-                for xs, ys, inds in switch_sink:
-                    to_eval.append(xs)
-                    to_eval.append(ys)
-                    to_eval.append(inds)
-            if to_eval:
-                mx.eval(to_eval)
+            # Evaluate the compact I/O with its block, before dropping wrappers.
+            with _bounded_prefill(base, pending):
+                base(input_ids)
+            if pending:
+                mx.eval(pending)
         finally:
             for parent, attr, original in reversed(restorations):
                 setattr(parent, attr, original)

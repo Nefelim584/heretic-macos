@@ -202,6 +202,50 @@ artifacts matching `SHA256SUMS.mlx`. See [`tests/README.md`](../tests/README.md)
 
 ## 4-bit performance on Apple Silicon
 
+### MLX prefill memory over three trials
+
+MLX now evaluates prompt activations in groups of four decoder layers.
+The token sequence, padding, native attention masks and KV cache stay intact.
+Single-token decoding has no extra synchronization. Batched logits and
+residuals no longer require a second full set of CPU rows for concatenation.
+
+**Isolated tradeoff.** On the same loaded Qwen3.5-4B base, alternating
+between a single graph and four-layer groups for the first two KL prompts
+(37 and 38 tokens) reduced the median extra active MLX memory by **74.5%**.
+The median batch took **4.5% longer**. These are three measurements per
+mode after warmup, clearing the allocator cache before each measurement.
+
+| KL prefill, batch size 2 | Single graph | Four-layer groups |
+|---|---:|---:|
+| Median peak above entry (MiB) | 330.53 | 84.24 |
+| Median time (ms) | 327.7 | 342.5 |
+
+**Full study.** One fresh MLX process, the same M1 Pro, converted checkpoint
+and [three-trial workload](#three-trials-with-fast-reset). Peak physical
+footprint was **4.51 GiB**, down from **4.85 GiB** (−7.1%). The run took
+**35.267 s** versus **56.522 s** previously. Even loading and modification
+were much faster in this run; the time difference cannot be attributed to
+prefill grouping.
+
+| Stage | Time (s) | Peak active MLX (MiB) | Peak above entry (MiB) |
+|---|---:|---:|---:|
+| Initial local load | 2.1796 | 2257.9 | 2257.9 |
+| Residual capture and means | 2.6872 | 2363.4 | 105.6 |
+| Four resets | 0.0020 | 2261.8 | 0.0 |
+| Four modifier applications | 12.3777 | 2395.7 | 137.8 |
+| KL first-token prefill | 6.1141 | 2362.0 | 100.1 |
+| Generation prompt prefill | 6.2723 | 2500.1 | 242.2 |
+| Decode and return responses | 5.1264 | 2443.0 | 69.2 |
+| Other evaluation work | 0.0873 | — | — |
+| Adapter export | 0.0060 | 2261.8 | 1.0 |
+| Other setup, study and CLI work | 0.4140 | — | — |
+
+The input ID hash, lengths, all three parameter sets and all six scores
+matched the previous MLX run exactly. Trial 3 won again. Reloading its
+adapter reproduced all eight KL logit vectors exactly. Separately, the
+eight base-model logit vectors and first KL batch's residuals were
+byte-identical to those saved before the change.
+
 ### Three trials with fast reset
 
 On the M1 Pro with 16 GiB, MLX completed a three-trial Qwen3.5-4B study
@@ -245,8 +289,8 @@ in the end-to-end time.
 Trial times sum reset, modification and evaluation only. On MLX the three
 trials took 35.833 s: **64.8% evaluation** and **35.2% modification**.
 The two prompt prefills together took 16.266 s (45.4% of trial time);
-decode took 19.3%. Profile prefill next, rather than optimizing reset
-further. On MPS, decode alone took 56.0% of trial time.
+decode took 19.3%. On MPS, decode alone took 56.0% of trial time.
+This comparison predates [bounded prefill](#mlx-prefill-memory-over-three-trials).
 
 **Comparability and export checks:**
 
@@ -391,3 +435,11 @@ read at export, including startup, not the sum of RSS and GPU counters on
 unified memory. Compare input hashes, lengths and trial parameters before
 comparing times. Each full run checks finite, changed logits and adapter
 reload against the evaluated trial (`atol=1e-4`, `rtol=0`).
+
+MLX full runs also report `mlx_active_memory`. For each measured stage,
+`peak_bytes` is the maximum active allocator footprint and `increase_bytes`
+is the maximum rise above the start of an individual call. These maxima
+can come from different calls. Prompt and decode are separate intervals;
+the enclosing evaluation is not counted again. These counters exclude
+cached buffers and non-MLX allocations. Do not sum them or add them to
+Darwin's process footprint.
