@@ -38,6 +38,8 @@ from mlx_lm.tuner.lora import LoRALinear
 from torch import Tensor
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
+from ...abliteration_math import compute_abliteration_factors
+from ...backends import CpuBackend, accumulate_residual_sum
 from ...utils import (
     Prompt,
     batchify,
@@ -91,6 +93,9 @@ class MlxModel:
         self.checkpoint = checkpoint
         self.revision = revision
         self._lora_rank: int | None = None
+        # Torch-boundary math (float64 accumulation, randomized low-rank SVD)
+        # runs on CPU; the same helpers the Torch runtime uses are reused here.
+        self.backend = CpuBackend()
 
         self.batch_size = batch_size
         self.max_response_length = max_response_length
@@ -320,6 +325,35 @@ class MlxModel:
             dim=0,
         )
 
+    def get_residuals_mean(
+        self,
+        prompts: list[Prompt],
+        winsorization_quantile: float = 1.0,
+    ) -> Tensor:
+        """Mean residual vector per layer, accumulated in float64 like the Torch runtime."""
+        if not prompts:
+            raise ValueError("prompts must not be empty")
+
+        running_sum = None
+        total_count = 0
+
+        for batch in batchify(prompts, self.batch_size):
+            batch_residuals = self.get_residuals(
+                batch, winsorization_quantile=winsorization_quantile
+            )
+
+            batch_sum = accumulate_residual_sum(batch_residuals, self.backend)
+
+            if running_sum is None:
+                running_sum = batch_sum
+            else:
+                running_sum += batch_sum
+
+            total_count += batch_residuals.shape[0]
+
+        assert running_sum is not None
+        return (running_sum / total_count).to(torch.float32)
+
     # --- modifier primitives (Abliteration; ARA adds I/O capture later) ----
 
     def get_layers(self) -> list[Any]:
@@ -401,6 +435,48 @@ class MlxModel:
         b = mx.array(np.asarray(lora_b, dtype=np.float32)).astype(dtype)
         module.lora_a = a
         module.lora_b = b
+
+    def abliterate_projection(
+        self,
+        *,
+        layer_index: int,
+        component: str,
+        module_index: int,
+        direction: Tensor,
+        weight: float,
+        row_normalization: str,
+        seed: int,
+    ) -> None:
+        """Write the abliteration update for one projection into its adapter."""
+        if self._lora_rank is None:
+            raise RuntimeError("Call apply_lora() before writing corrections.")
+
+        module = self.get_layer_modules(layer_index)[component][module_index]
+        if not isinstance(module, LoRALinear):
+            raise TypeError("Call apply_lora() before writing corrections.")
+
+        # Extract the base weight as a float32 Torch tensor and compute the
+        # factors with the exact same math the Torch runtime uses.
+        base_weight = torch.from_numpy(
+            np.array(module.linear.weight.astype(mx.float32))
+        )
+        lora_a, lora_b = compute_abliteration_factors(
+            base_weight=base_weight,
+            direction=direction,
+            weight=weight,
+            row_normalization=row_normalization,
+            rank=self._lora_rank,
+            seed=seed,
+            backend=self.backend,
+        )
+
+        self.set_lora_factors(
+            layer_index,
+            component,
+            module_index,
+            lora_a.T.contiguous().numpy(),
+            lora_b.T.contiguous().numpy(),
+        )
 
     def reset_model(self) -> bool:
         """Reload the checkpoint, discarding all adapter state."""

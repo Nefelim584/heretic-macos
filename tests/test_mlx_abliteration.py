@@ -25,6 +25,7 @@ import mlx.core as mx
 from mlx_fixtures import PROMPTS, build_tiny_qwen2, torch_reference
 from mlx_lm.tuner.utils import load_adapters
 
+from heretic.backends import lowrank_svd
 from heretic.runtimes.mlx import MlxModel
 
 LAYER = 0
@@ -213,3 +214,29 @@ def test_merged_export_reloads(paths: tuple[Path, Path], tmp_path: Path) -> None
     reloaded = MlxModel(str(merged_dir), batch_size=1, max_response_length=3)
     after = reloaded.get_logits(PROMPTS)
     assert torch.allclose(before, after, atol=1e-3)
+
+
+def test_residuals_mean_matches_float64_reference(paths: tuple[Path, Path]) -> None:
+    model = make_model(paths)
+    residuals = model.get_residuals(PROMPTS)
+    expected = residuals.to(torch.float64).mean(dim=0).to(torch.float32)
+
+    ours = model.get_residuals_mean(PROMPTS)
+    assert torch.allclose(ours, expected, atol=1e-6)
+
+    # Batch size must not change the result (float64 accumulation).
+    batched = MlxModel(str(paths[1]), batch_size=3, max_response_length=3)
+    assert torch.allclose(batched.get_residuals_mean(PROMPTS), ours, atol=1e-6)
+
+
+def test_backend_shim_for_torch_math(paths: tuple[Path, Path]) -> None:
+    model = make_model(paths)
+    assert model.backend.lowrank_svd_device(torch.device("cpu")) == torch.device("cpu")
+
+    torch.manual_seed(3)
+    weight = torch.randn(16, 16)
+    first = lowrank_svd(weight, q=6, niter=4, seed=12345, backend=model.backend)
+    second = lowrank_svd(weight, q=6, niter=4, seed=12345, backend=model.backend)
+
+    for left, right in zip(first, second):
+        assert torch.equal(left, right)

@@ -159,3 +159,21 @@ class ModifierRuntime(Protocol):
     def get_module_io_batched(self, prompts: list[Prompt]) -> ModuleIO:
         """Module inputs and outputs at the last prompt token, per layer/component."""
         ...
+
+    def abliterate_projection(
+        self,
+        *,
+        layer_index: int,
+        component: str,
+        module_index: int,
+        direction: Tensor,
+        weight: float,
+        row_normalization: str,
+        seed: int,
+    ) -> None:
+        """Write the abliteration update for one projection into its adapter.
+
+        ``direction`` is the residual direction at the layer, ``weight`` the
+        ablation strength, ``row_normalization`` one of ``"none"``/``"pre"``/``"full"``.
+        """
+        ...

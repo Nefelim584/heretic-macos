@@ -24,7 +24,6 @@ from torch import Tensor
 
 from .config import DatasetSpecification, SingleDatasetSpecification
 from .config import Settings as HereticSettings
-from .model import Model
 from .utils import Prompt, deep_merge_dicts, load_prompts
 
 T = TypeVar("T")
@@ -162,7 +161,10 @@ class Context:
     Acts as a quasi-API for plugins to access Heretic functionality.
     """
 
-    def __init__(self, settings: HereticSettings, model: Model) -> None:
+    def __init__(self, settings: HereticSettings, model: Any) -> None:
+        # The concrete runtime model: ``Model`` on Torch, ``MlxModel`` on MLX.
+        # Plugins should prefer the managed methods below; ``get_model()``
+        # returns whatever runtime is active.
         self._model = model
         self._settings = settings
         self._responses_cache: dict[tuple[tuple[str, str], ...], list[str]] = {}
@@ -185,7 +187,7 @@ class Context:
     def get_residuals(self, prompts: list[Prompt]) -> Tensor:
         return self._model.get_residuals_batched(prompts)
 
-    def get_model(self) -> Model:
+    def get_model(self) -> Any:
         """
         Prefer managed methods (`get_responses` etc.) unless you
         actually need access to the model object.

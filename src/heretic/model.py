@@ -6,6 +6,7 @@ from collections.abc import Callable
 from contextlib import suppress
 from typing import Any, cast
 
+import bitsandbytes.functional as BNB_F
 import torch
 from packaging.version import Version
 from peft import LoraConfig, PeftModel, get_peft_model
@@ -29,6 +30,7 @@ from transformers.generation import (
     GenerateDecoderOnlyOutput,
 )
 
+from .abliteration_math import compute_abliteration_factors
 from .backends import (
     Backend,
     DeviceClass,
@@ -617,6 +619,59 @@ class Model(ModelRuntime, ModifierRuntime):
         self.tokenizer.push_to_hub(repo_id, private=private, token=token)
         if self.processor is not None:
             self.processor.push_to_hub(repo_id, private=private, token=token)
+
+    def abliterate_projection(
+        self,
+        *,
+        layer_index: int,
+        component: str,
+        module_index: int,
+        direction: Tensor,
+        weight: float,
+        row_normalization: str,
+        seed: int,
+    ) -> None:
+        # Guard against calling this method at the wrong time.
+        assert isinstance(self.model, PeftModel)
+
+        module: Any = self.get_layer_modules(layer_index)[component][module_index]
+
+        # Use the FP32 residual direction directly (no downcast/upcast)
+        # and move to the correct device.
+        v = direction.to(module.weight.device)
+
+        # Get W (dequantize if necessary).
+        base_weight = cast(Tensor, module.base_layer.weight)
+        quant_state = getattr(base_weight, "quant_state", None)
+
+        if quant_state is None:
+            W = base_weight.to(torch.float32)
+        else:
+            # 4-bit quantization.
+            W = BNB_F.dequantize_4bit(
+                base_weight.data,
+                quant_state,
+            ).to(torch.float32)
+
+        # Flatten weight matrix to (out_features, in_features).
+        W = W.view(W.shape[0], -1)
+
+        lora_A, lora_B = compute_abliteration_factors(
+            base_weight=W,
+            direction=v,
+            weight=weight,
+            row_normalization=row_normalization,
+            rank=self.peft_config.r,
+            seed=seed,
+            backend=self.backend,
+        )
+
+        # Assign to adapters. The adapter name is "default", because that's
+        # what PEFT uses when no name is explicitly specified, as above.
+        weight_A = cast(Tensor, module.lora_A["default"].weight)
+        weight_B = cast(Tensor, module.lora_B["default"].weight)
+        weight_A.data = lora_A.to(weight_A.dtype)
+        weight_B.data = lora_B.to(weight_B.dtype)
 
     def reset_model(self) -> bool:
         """

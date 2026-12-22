@@ -5,6 +5,7 @@ import lm_eval
 from lm_eval.models.huggingface import HFLM
 from pydantic import BaseModel, Field, NonNegativeInt
 
+from heretic.model import Model
 from heretic.scorer import Context, Score, Scorer
 from heretic.utils import print
 
@@ -48,6 +49,14 @@ class BenchmarkScore(Scorer):
 
     def get_score(self, ctx: Context) -> Score:
         model = ctx.get_model()
+
+        if not isinstance(model, Model):
+            raise TypeError(
+                f"{self.__class__.__name__} requires the Torch runtime; "
+                f"got {type(model).__name__}. Disable this scorer for "
+                "non-Torch runtimes."
+            )
+
         expected_device = model.backend.eval_device(model.model)
 
         # lm-eval 0.4.x derives the device from an already-initialized model.
@@ -55,7 +64,7 @@ class BenchmarkScore(Scorer):
         # the backend's expectation.
         hflm = HFLM(
             pretrained=model.model,
-            tokenizer=model.tokenizer,  # ty: ignore[invalid-argument-type]
+            tokenizer=model.tokenizer,
             batch_size="auto"
             if self.settings.batch_size == 0
             else self.settings.batch_size,
