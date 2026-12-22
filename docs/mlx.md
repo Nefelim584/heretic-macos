@@ -202,6 +202,15 @@ artifacts matching `SHA256SUMS.mlx`. See [`tests/README.md`](../tests/README.md)
 
 ## 4-bit performance on Apple Silicon
 
+### Full row normalization update
+
+The rank-one correction is applied with `addr_` and the following
+normalization, rescaling and subtraction run in place on the already
+copied normalized matrix. The LoRA factors are byte-identical to the
+previous implementation. Per projection on the M1 Pro (CPU, Qwen3.5-4B):
+`o_proj` 72 → 48 ms, `down_proj` 141 → 89 ms. The randomized low-rank
+SVD remains the largest cost (44–48% of one projection).
+
 ### MLX prefill memory over three trials
 
 MLX now evaluates prompt activations in groups of four decoder layers.

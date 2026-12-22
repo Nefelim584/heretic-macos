@@ -69,13 +69,16 @@ def compute_abliteration_factors(
         lora_B = W_row_norms * lora_B
     elif row_normalization == "full":
         # Approximates https://huggingface.co/blog/grimjim/norm-preserving-biprojected-abliteration
-        W = W + lora_B @ lora_A
+        # W is a fresh normalized copy here, so update it in place. The rank-one
+        # outer product is computed elementwise (bit-identical to lora_B @ lora_A)
+        # without materializing it.
+        W.addr_(lora_B[:, 0], lora_A[0])
         # Normalize the adjusted weight matrix along the rows.
-        W = F.normalize(W, p=2, dim=1)
+        F.normalize(W, p=2, dim=1, out=W)
         # Restore the original row norms of the weight matrix.
-        W = W * W_row_norms
+        W.mul_(W_row_norms)
         # Subtract the original matrix to turn W into a delta.
-        W = W - W_org
+        W.sub_(W_org)
         # Use a low-rank SVD to get an approximation of the matrix.
         U, S, Vh = lowrank_svd(
             W,
