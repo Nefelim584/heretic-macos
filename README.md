@@ -283,6 +283,32 @@ Both sets must be nonempty. If any layer has numerical rank below `k`, the
 run stops rather than adding arbitrary directions. Reduce `k` or use more
 varied prompts.
 
+#### Optional whitening
+
+To account for natural variation in good prompts, add these keys under
+`[modifier.SVDAbliteration]`. Whitening is off by default. It requires at
+least two good prompts and retains their individual residuals on CPU, not
+just the mean. It works with fewer prompts than hidden dimensions.
+
+```toml
+whitening = true
+whitening_regularization = 0.01
+```
+
+For each layer, let $\mu$ and $C$ be the mean and sample covariance of
+**only the good prompts**, and $d$ the hidden width. The regularized metric
+is $M = C + \alpha \operatorname{tr}(C) I / d$, where $\alpha$ is the
+positive `whitening_regularization`. Larger values reduce the effect of
+whitening. The ridge is floored at float64 machine epsilon times the largest
+covariance eigenvalue. With zero background variance, the ordinary SVD applies.
+
+The top `k` right singular vectors $V_k$ of $(H_{\rm bad}-\mu)M^{-1/2}$
+describe whitened activations. Map them back with $M^{1/2}V_k$ and take
+the orthonormal columns from a reduced QR **before** projecting weights.
+The selected row normalization and LoRA compression then work as above.
+The CPU implementation uses a thin SVD of centered good activations rather
+than forming or inverting a dense covariance matrix.
+
 
 ## Reproducibility and the Heretic Grimoire
 

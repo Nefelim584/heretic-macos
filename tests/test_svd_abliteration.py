@@ -9,7 +9,11 @@ from torch import Tensor
 
 from heretic.abliteration_math import compute_abliteration_factors
 from heretic.backends import CpuBackend
-from heretic.modifiers.svd_abliteration import Settings, _layer_basis
+from heretic.modifiers.svd_abliteration import (
+    Settings,
+    _layer_basis,
+    _whitened_layer_basis,
+)
 
 
 def test_shift_is_not_centered_away() -> None:
@@ -48,6 +52,67 @@ def test_degenerate_or_nonfinite_activations_are_rejected() -> None:
 def test_invalid_k(k) -> None:
     with pytest.raises(ValidationError, match="k"):
         Settings(k=k)
+
+
+@pytest.mark.parametrize("strength", [0.0, -0.1, float("inf"), float("nan")])
+def test_invalid_regularization(strength: float) -> None:
+    with pytest.raises(ValidationError, match="whitening_regularization"):
+        Settings(whitening=True, whitening_regularization=strength)
+
+
+@pytest.mark.parametrize("n_good,width", [(4, 13), (15, 5)])
+def test_whitening_matches_dense_cholesky(n_good: int, width: int) -> None:
+    gen = torch.Generator().manual_seed(1516)
+    good = torch.randn(n_good, width, generator=gen, dtype=torch.float64)
+    good[0] = good[1]
+    bad = torch.randn(7, width, generator=gen, dtype=torch.float64)
+    alpha = 0.03
+    q = _whitened_layer_basis(good, bad, 2, 0, alpha)
+
+    # An independent whitening factor differs from ZCA by an orthogonal
+    # change of coordinates. The restored subspace must be the same.
+    cov = torch.cov(good.T)
+    ridge = alpha * cov.trace() / width
+    root = torch.linalg.cholesky(cov + ridge * torch.eye(width, dtype=good.dtype))
+    white = torch.linalg.solve_triangular(root, (bad - good.mean(0)).T, upper=False)
+    directions = torch.linalg.svd(white, full_matrices=False).U[:, :2]
+    ref = torch.linalg.qr(root @ directions).Q
+    torch.testing.assert_close(q.T @ q, torch.eye(2, dtype=q.dtype), atol=1e-12, rtol=0)
+    torch.testing.assert_close(q @ q.T, ref @ ref.T, atol=1e-10, rtol=0)
+
+
+@pytest.mark.parametrize("variance", [0.0, 1.0])
+def test_isotropic_or_constant_background_preserves_subspace(variance: float) -> None:
+    eye = torch.eye(4)
+    mean = torch.tensor([2.0, -2.0, 1.0, 3.0])
+    good = mean + variance * torch.cat([eye, -eye])
+    bad = mean + torch.diag(torch.tensor([4.0, 3.0, 2.0, 1.0]))
+    q = _whitened_layer_basis(good, bad, 2, 0, 0.01)
+    torch.testing.assert_close(q @ q.T, eye[:, :2] @ eye[:2])
+
+
+def test_whitening_suppresses_high_variance_background() -> None:
+    # Plain SVD selects the first axis; whitening exposes the weaker shift
+    # in the zero-variance complement, even with fewer samples than features.
+    good = torch.tensor([[1e5, 0, 0, 0], [-1e5, 0, 0, 0]])
+    bad = torch.tensor([[10.0, 0, 0, 0], [0, 1.0, 0, 0]])
+    plain = _layer_basis(good.mean(0), bad, 1, 0)
+    q = _whitened_layer_basis(good, bad, 1, 0, 0.01)
+    torch.testing.assert_close(
+        plain @ plain.T, torch.diag(torch.tensor([1.0, 0, 0, 0]))
+    )
+    torch.testing.assert_close(q @ q.T, torch.diag(torch.tensor([0.0, 1, 0, 0])))
+
+
+def test_whitening_rejects_nonfinite_inputs_and_insufficient_rank() -> None:
+    good = torch.eye(3)
+    bad = torch.ones(4, 3)
+    with pytest.raises(ValueError, match="Non-finite good.*layer 3"):
+        _whitened_layer_basis(good * torch.nan, bad, 1, 3, 0.01)
+    with pytest.raises(ValueError, match="Non-finite.*layer 4"):
+        _whitened_layer_basis(good, bad * torch.inf, 1, 4, 0.01)
+    with pytest.raises(ValueError, match="numerical rank 1 at layer 5"):
+        _whitened_layer_basis(good, bad, 2, 5, 0.01)
 
 
 def factors(w: Tensor, q: Tensor, mode: str, rank: int) -> tuple[Tensor, Tensor]:

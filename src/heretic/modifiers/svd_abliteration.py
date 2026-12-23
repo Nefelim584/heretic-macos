@@ -17,6 +17,8 @@ from heretic.utils import print
 class Settings(PromptSettings):
     k: PositiveInt = Field(default=2, strict=True)
     weight: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    whitening: bool = False
+    whitening_regularization: float = Field(default=0.01, gt=0, allow_inf_nan=False)
     row_normalization: RowNormalization = RowNormalization.NONE
     full_normalization_lora_rank: PositiveInt = Field(default=3, strict=True)
 
@@ -27,9 +29,10 @@ class Parameters(Serializable):
     weight: float
     row_normalization: str
     lora_rank: int
+    whitening_regularization: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return {key: value for key, value in asdict(self).items() if value is not None}
 
     def to_presentation_dict(self) -> dict[str, str]:
         return {key: str(value) for key, value in self.to_dict().items()}
@@ -39,9 +42,8 @@ class Parameters(Serializable):
         return cls(**data)
 
 
-def _layer_basis(good_mean: Tensor, bad: Tensor, k: int, layer: int) -> Tensor:
-    # The prompts are unpaired. Centering again would remove the mean shift.
-    differences = bad - good_mean
+def _top_directions(differences: Tensor, k: int, layer: int) -> Tensor:
+    """Return the leading right singular vectors as rows, without recentering."""
     if not torch.isfinite(differences).all():
         raise ValueError(f"Non-finite residual differences at layer {layer}")
 
@@ -52,8 +54,48 @@ def _layer_basis(good_mean: Tensor, bad: Tensor, k: int, layer: int) -> Tensor:
     if k > rank:
         raise ValueError(f"k={k} exceeds numerical rank {rank} at layer {layer}")
 
+    return vh[:k]
+
+
+def _layer_basis(good_mean: Tensor, bad: Tensor, k: int, layer: int) -> Tensor:
     # A view would retain the entire right singular matrix for every layer.
-    return vh[:k].T.clone(memory_format=torch.contiguous_format)
+    rows = _top_directions(bad - good_mean, k, layer)
+    return rows.T.clone(memory_format=torch.contiguous_format)
+
+
+def _scale_axes(rows: Tensor, axes: Tensor, scales: Tensor) -> Tensor:
+    """Scale along orthonormal rows of axes; leave their complement unchanged."""
+    return torch.addmm(rows, (rows @ axes.T) * (scales - 1), axes)
+
+
+def _whitened_layer_basis(
+    good: Tensor, bad: Tensor, k: int, layer: int, regularization: float
+) -> Tensor:
+    """Whiten residual differences and map activation vectors back before QR."""
+    if not torch.isfinite(good).all():
+        raise ValueError(f"Non-finite good residuals at layer {layer}")
+    mean = good.mean(dim=0, dtype=torch.float64)
+    if torch.equal(good, good[0].expand_as(good)):
+        # Constant background: there is no preferred axis or variance scale.
+        return _layer_basis(good[0], bad, k, layer)
+
+    # Only the good prompts determine the metric. The thin SVD avoids forming
+    # a hidden-by-hidden covariance when there are fewer prompts than features.
+    _, s, axes = torch.linalg.svd(good - mean, full_matrices=False)
+
+    # Relative eigenvalues of the sample covariance. The common factor
+    # s[0]**2 / (n_good - 1) cancels in the ratio to the ridge.
+    variances = (s / s[0]).square()
+    ridge = (variances.sum() / good.shape[1] * regularization).clamp_min(
+        torch.finfo(variances.dtype).eps
+    )
+    scales = (1 + variances / ridge).sqrt()
+    whitened = _scale_axes(bad - mean, axes, scales.reciprocal())
+    rows = _top_directions(whitened, k, layer)
+    # Undo whitening on activation vectors, not on projection weights. The
+    # inverse stretch preserves the span but not orthogonality in model space.
+    restored = _scale_axes(rows, axes, scales)
+    return torch.linalg.qr(restored.T, mode="reduced").Q.to(bad.dtype)
 
 
 class SVDAbliteration(Modifier[Parameters]):
@@ -75,23 +117,41 @@ class SVDAbliteration(Modifier[Parameters]):
             raise ValueError("good_prompts and bad_prompts must both be nonempty")
         if settings.k > len(bad):
             raise ValueError(f"k={settings.k} exceeds the {len(bad)} bad prompts")
+        if settings.whitening and len(good) < 2:
+            raise ValueError("Whitening requires at least two good prompts")
 
-        print(f"Computing rank-{settings.k} residual bases on CPU...")
-        means = model.get_residuals_mean(good)
-        if settings.k > means.shape[-1]:
-            raise ValueError(f"k={settings.k} exceeds hidden size {means.shape[-1]}")
+        regularization = (
+            settings.whitening_regularization if settings.whitening else None
+        )
+        method = "whitened SVD" if settings.whitening else "SVD"
+        print(f"Computing rank-{settings.k} residual bases with {method} on CPU...")
+        # Layer first: retain individual good observations only for whitening.
+        background = (
+            ctx.get_residuals(good).cpu().transpose(0, 1)
+            if settings.whitening
+            else model.get_residuals_mean(good)
+        )
+        if settings.k > background.shape[-1]:
+            raise ValueError(
+                f"k={settings.k} exceeds hidden size {background.shape[-1]}"
+            )
         residuals = ctx.get_residuals(bad).cpu()
-        # Index 0 holds the embeddings, not the output of the first decoder layer.
+        # Index 0 holds the embeddings, not the first decoder layer's output.
         self.bases = [
-            _layer_basis(means[i + 1], residuals[:, i + 1], settings.k, i)
+            _layer_basis(background[i + 1], residuals[:, i + 1], settings.k, i)
+            if regularization is None
+            else _whitened_layer_basis(
+                background[i + 1], residuals[:, i + 1], settings.k, i, regularization
+            )
             for i in range(len(model.get_layers()))
         ]
-        del residuals
+        del background, residuals
 
         self.parameters = Parameters(
             k=settings.k,
             weight=settings.weight,
             row_normalization=settings.row_normalization.value,
+            whitening_regularization=regularization,
             lora_rank=(
                 settings.full_normalization_lora_rank
                 if settings.row_normalization == RowNormalization.FULL

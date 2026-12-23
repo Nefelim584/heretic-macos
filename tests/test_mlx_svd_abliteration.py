@@ -45,7 +45,9 @@ def make_model(settings: InitOnlySettings) -> Any:
     return MlxModel.from_settings(settings)
 
 
-def config(runtime: RuntimeKind, path: Path, tmp: Path, mode: str) -> InitOnlySettings:
+def config(
+    runtime: RuntimeKind, path: Path, tmp: Path, mode: str, whitening: bool = False
+) -> InitOnlySettings:
     return InitOnlySettings.model_validate(
         {
             "runtime": runtime,
@@ -65,6 +67,8 @@ def config(runtime: RuntimeKind, path: Path, tmp: Path, mode: str) -> InitOnlySe
                     "bad_prompts": {"dataset": str(tmp / "bad.txt")},
                     "k": 2,
                     "weight": 0.7,
+                    "whitening": whitening,
+                    "whitening_regularization": 0.05,
                     "row_normalization": mode,
                     "full_normalization_lora_rank": 3,
                 }
@@ -73,17 +77,18 @@ def config(runtime: RuntimeKind, path: Path, tmp: Path, mode: str) -> InitOnlySe
     )
 
 
+@pytest.mark.parametrize("whitening", [False, True])
 @pytest.mark.parametrize("mode", ["none", "pre", "full"])
 @torch.no_grad()
 def test_fixed_trial_and_reload(
-    checkpoint: tuple[RuntimeKind, Path], tmp_path: Path, mode: str
+    checkpoint: tuple[RuntimeKind, Path], tmp_path: Path, mode: str, whitening: bool
 ) -> None:
     runtime, path = checkpoint
     (tmp_path / "good.txt").write_text("t4\nt8 t9\n")
     (tmp_path / "bad.txt").write_text("\n".join(p.user for p in PROMPTS))
     probe = tmp_path / "eval.txt"
     probe.write_text("t12\nt14 t15 t16\n")
-    settings = config(runtime, path, tmp_path, mode)
+    settings = config(runtime, path, tmp_path, mode, whitening)
     model = make_model(settings)
     ctx = Context(settings, model)
     scorer = KLDivergence(
@@ -101,12 +106,24 @@ def test_fixed_trial_and_reload(
     modifier = load_and_init_modifiers(settings, model)[0].modifier
     assert isinstance(modifier, SVDAbliteration)
     good = ctx.load_prompts(modifier.settings.good_prompts)
-    mean = torch.cat([model.get_residuals([p]) for p in good]).mean(0)
+    background = torch.cat([model.get_residuals([p]) for p in good]).double()
     assert len(modifier.bases) == len(model.get_layers())
     for i, q in enumerate(modifier.bases):
-        d = singles[:, i + 1] - mean[i + 1]
-        ref = torch.linalg.svd(d.double(), full_matrices=False).Vh[:2].float()
-        torch.testing.assert_close(q @ q.T, ref.T @ ref, atol=2e-5, rtol=1e-4)
+        x = background[:, i + 1]
+        d = singles[:, i + 1].double() - x.mean(0)
+        if whitening:
+            # Two good prompts give one nonzero covariance eigenvalue.
+            axis = torch.nn.functional.normalize(x[0] - x[1], dim=0)
+            stretch = (1 + x.shape[1] / 0.05) ** 0.5
+            root = torch.eye(x.shape[1], dtype=x.dtype) + (stretch - 1) * torch.outer(
+                axis, axis
+            )
+            white = torch.linalg.solve(root, d.T)
+            vectors = torch.linalg.svd(white, full_matrices=False).U[:, :2]
+            ref = torch.linalg.qr(root @ vectors).Q.float()
+        else:
+            ref = torch.linalg.svd(d, full_matrices=False).Vh[:2].T.float()
+        torch.testing.assert_close(q @ q.T, ref @ ref.T, atol=2e-5, rtol=1e-4)
 
     study = optuna.create_study()
     trial = study.ask()
@@ -126,6 +143,10 @@ def test_fixed_trial_and_reload(
     torch.testing.assert_close(ctx.get_logits(scorer.prompts), base, atol=1e-5, rtol=0)
     saved = json.loads(json.dumps(study.best_trial.user_attrs["parameters"]))
     assert saved["lora_rank"] == (3 if mode == "full" else 2)
+    if whitening:
+        assert saved["whitening_regularization"] == 0.05
+    else:
+        assert "whitening_regularization" not in saved
     modifier.modify_model(ctx, modifier.parameters_class.from_dict(saved))
     torch.testing.assert_close(
         ctx.get_logits(scorer.prompts), modified, atol=1e-5, rtol=0
@@ -143,14 +164,19 @@ def test_fixed_trial_and_reload(
 
 
 @pytest.mark.parametrize(
-    "good,bad,message",
-    [("", "t4\nt5", "nonempty"), ("t3", "", "nonempty"), ("t3", "t4", "k=2")],
+    "good,bad,whitening,message",
+    [
+        ("", "t4\nt5", False, "nonempty"),
+        ("t3", "", False, "nonempty"),
+        ("t3", "t4", False, "k=2"),
+        ("t3", "t4\nt5", True, "at least two good prompts"),
+    ],
 )
 def test_invalid_prompt_counts(
-    tmp_path: Path, good: str, bad: str, message: str
+    tmp_path: Path, good: str, bad: str, whitening: bool, message: str
 ) -> None:
     (tmp_path / "good.txt").write_text(good)
     (tmp_path / "bad.txt").write_text(bad)
-    settings = config(RuntimeKind.TORCH, tmp_path, tmp_path, "none")
+    settings = config(RuntimeKind.TORCH, tmp_path, tmp_path, "none", whitening)
     with pytest.raises(ValueError, match=message):
         load_and_init_modifiers(settings, None)
