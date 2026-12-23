@@ -22,6 +22,7 @@ import tomli_w
 import torch
 from peft import PeftModel
 
+from heretic import abliteration_math
 from heretic.config import Settings, SingleDatasetSpecification
 from heretic.evaluator import Evaluator
 from heretic.model import Model
@@ -165,6 +166,8 @@ def benchmark(settings: Settings, short: bool) -> None:
     probe = []
     memory: dict[str, dict[str, int]] = {}
     active = 0
+    svd_calls = 0
+    svd_seconds = 0.0
 
     def begin_memory() -> None:
         nonlocal active
@@ -190,6 +193,18 @@ def benchmark(settings: Settings, short: bool) -> None:
 
         stack.enter_context(patch.object(cls, "reset_model", record_reset))
 
+        svd = abliteration_math.lowrank_svd
+
+        def record_svd(*args, **kwargs):
+            nonlocal svd_calls, svd_seconds
+            t = perf_counter()
+            result = svd(*args, **kwargs)
+            svd_seconds += perf_counter() - t
+            svd_calls += 1
+            return result
+
+        stack.enter_context(patch.object(abliteration_math, "lowrank_svd", record_svd))
+
         def measure(owner: Any, name: str, stage: str) -> None:
             original = getattr(owner, name)
 
@@ -197,7 +212,10 @@ def benchmark(settings: Settings, short: bool) -> None:
             def measured(*args, **kwargs):
                 nonlocal start, end, first, peak, probe
                 nonlocal baseline, latest, trial, best, selected
-                if stage == "reset":
+                if stage == "reset" or (
+                    stage == "export" and "evaluation" in blocks[-1]
+                ):
+                    # A resident winner goes straight from evaluation to export.
                     blocks.append(defaultdict(float))
                 if stage == "generation":
                     first = 0.0
@@ -323,17 +341,19 @@ def benchmark(settings: Settings, short: bool) -> None:
         run()
 
     n = settings.n_trials
+    reuse = mlx and selected == n - 1
+    applications = n if reuse else n + 1
     if (
         not end
         or len(scores) != n
-        or len(parameters) != n + 1
+        or len(parameters) != applications
         or parameters[selected] != parameters[-1]
         or baseline is None
         or trial is None
     ):
-        raise RuntimeError("The CLI did not restore and export the selected trial")
-    if len(fast_resets) != n + 1 or not all(fast_resets):
-        raise RuntimeError(f"Expected {n + 1} fast resets, got {fast_resets}")
+        raise RuntimeError("The CLI did not apply and export the selected trial")
+    if len(fast_resets) != applications or not all(fast_resets):
+        raise RuntimeError(f"Expected {applications} fast resets, got {fast_resets}")
     # Two training sets once, then KL and KeywordRate at baseline and per trial.
     if len(inputs) != 16 * (n + 2) or len(lengths) != 8 * (n + 1) or not all(lengths):
         raise RuntimeError(
@@ -364,11 +384,14 @@ def benchmark(settings: Settings, short: bool) -> None:
                 "scores": scores[selected],
                 "selected_trial": selected + 1,
                 "fast_resets": sum(fast_resets),
+                "reused_trial": reuse,
+                "svd_calls": svd_calls,
+                "svd_s": svd_seconds,
                 "setup_stages_s": blocks[0],
                 "trials": [
                     {"parameters": params, "scores": result, "stages_s": block}
                     for params, result, block in zip(
-                        parameters[:-1], scores, blocks[1:-1], strict=True
+                        parameters[:n], scores, blocks[1:-1], strict=True
                     )
                 ],
                 "restore_stages_s": blocks[-1],

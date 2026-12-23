@@ -736,8 +736,18 @@ def run():
     start_index = 0
     start_time = time.perf_counter()
 
+    # Built-in MLX scorers leave the evaluated adapter intact. External
+    # plugins may mutate the model, so retain the normal replay path for them.
+    can_reuse_trial = (
+        settings.runtime == RuntimeKind.MLX
+        and is_builtin_plugin(modifier_entry.config.plugin)
+        and evaluator.all_scorers_builtin()
+    )
+    resident_trial: int | None = None
+
     def objective(trial: Trial) -> tuple[float, ...]:
-        nonlocal trial_index
+        nonlocal trial_index, resident_trial
+        resident_trial = None
         trial_index += 1
         trial.set_user_attr("index", trial_index)
 
@@ -778,6 +788,8 @@ def run():
         )
         print_memory_usage()
 
+        if can_reuse_trial:
+            resident_trial = trial.number
         return objective_values
 
     def objective_wrapper(trial: Trial) -> tuple[float, ...]:
@@ -915,6 +927,7 @@ def run():
             if settings.trial_index is not None:
                 trial_loop_active = False
 
+            reuse_trial = False
             if reproduction_mode:
                 trial = create_trial(
                     values=[],
@@ -985,6 +998,7 @@ def run():
                     break
 
                 if settings.enable_shell and trial == "shell":
+                    resident_trial = None
                     print()
                     print(
                         "[bold blue]This is an IPython shell running inside this Heretic session.[/]"
@@ -1032,9 +1046,15 @@ def run():
                         continue
 
                 print()
-                print(
-                    f"Restoring model from trial [bold]{trial.user_attrs['index']}[/]..."
+                reuse_trial = (
+                    resident_trial is not None and resident_trial == trial.number
                 )
+                if reuse_trial:
+                    print(f"Using loaded trial [bold]{trial.user_attrs['index']}[/].")
+                else:
+                    print(
+                        f"Restoring model from trial [bold]{trial.user_attrs['index']}[/]..."
+                    )
 
             print("* Parameters:")
             for name, value in modifier.render_trial_parameters(trial).items():
@@ -1053,7 +1073,11 @@ def run():
                 )
                 modifier.modify_model(ctx, parameters)
 
-            reset_trial_model()
+            # Only the first selection after evaluation can reuse the adapter.
+            # Actions such as merging may subsequently replace its weights.
+            if not reuse_trial:
+                reset_trial_model()
+            resident_trial = None
 
             action_loop_active = True
 

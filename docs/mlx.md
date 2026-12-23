@@ -127,6 +127,13 @@ on every adapted projection, including routed and shared experts. Layers
 skipped by the next trial therefore contribute no previous correction,
 including in the exported adapter.
 
+With built-in modifiers and scorers, selecting the last trial just evaluated
+on MLX uses the loaded adapter directly. This also applies to a single trial.
+Selecting an earlier trial, reopening a completed study, reproducing a model
+or entering the shell requires a fresh application of the modifier. Reuse
+is limited to the first selection after evaluation; it does not cache weights
+across actions or change the reset after a merge.
+
 Saving an adapter keeps this fast path available. A merged export changes
 the base weights, so the next reset reloads the original checkpoint. Changing
 `model` or `model_commit` also triggers a reload.
@@ -202,6 +209,37 @@ artifacts matching `SHA256SUMS.mlx`. See [`tests/README.md`](../tests/README.md)
 
 ## 4-bit performance on Apple Silicon
 
+### Reusing the selected MLX trial
+
+One run of the [three-trial workload](#three-trials-with-fast-reset) on
+the same M1 Pro and Qwen3.5-4B 4-bit checkpoint, compared with the
+[bounded prefill run](#mlx-prefill-memory-over-three-trials). This includes
+the in-place normalization update below. MLX now shares its float32 base
+weight buffer with Torch for abliteration instead of making a second copy.
+
+| Measure | Bounded prefill | With trial reuse |
+|---|---:|---:|
+| Fast resets / modifier applications | 4 / 4 | 3 / 3 |
+| Modifier during the three trials (s) | 8.897 | 8.714 |
+| Modifier to restore trial 3 (s) | 3.480 | 0 |
+| Total modifier time (s) | 12.378 | 8.714 |
+| Load through adapter export (s) | 35.267 | 33.796 |
+| Peak process footprint (GiB) | 4.51 | 4.12 |
+
+Trial 3 won again. Input IDs, prompt and response lengths, trial parameters
+and all six scores matched exactly. Reloading the adapter on a clean base
+reproduced the selected trial's eight logit vectors with zero maximum error.
+The main saving was eliminating a repeated application, not accelerating
+each decomposition. Single-run wall times also include variation in loading
+and evaluation.
+
+The three trials made 42, 39 and 44 randomized SVD calls. Replaying trial 3
+would have added another 44. The 125 calls took 6.679 s (76.6% of modifier
+time). In a separate CPU profile of `o_proj` and `down_proj` deltas from
+layer 3, matrix multiplication accounted for 86–88% of `torch.svd_lowrank`
+time and QR for 11%. Changing memory layout was not bit-exact across matrix
+shapes, so the layout, seed, rank and six power iterations are unchanged.
+
 ### Full row normalization update
 
 The rank-one correction is applied with `addr_` and the following
@@ -209,7 +247,7 @@ normalization, rescaling and subtraction run in place on the already
 copied normalized matrix. The LoRA factors are byte-identical to the
 previous implementation. Per projection on the M1 Pro (CPU, Qwen3.5-4B):
 `o_proj` 72 → 48 ms, `down_proj` 141 → 89 ms. The randomized low-rank
-SVD remains the largest cost (44–48% of one projection).
+SVD was the largest cost **before** the update (44–48% of one projection).
 
 ### MLX prefill memory over three trials
 
@@ -430,8 +468,12 @@ Omit `--trials` for a single trial with the current reset implementation.
 Use `--short` **instead of** `--trials` for the separate generation warmup
 and three repeats. The full-run JSON includes setup, each trial's parameters,
 scores and stage times, the 1-based selected trial, the fast-reset count and
-the restoration/export stages. The script checks that the restored parameters
-match the selected trial before verifying its exported weights.
+the restoration/export stages. `reused_trial` indicates direct export of
+the loaded winner; in this case `restore_stages_s` contains only export.
+The script checks the number of applications and the final parameters
+before verifying the exported weights. `svd_calls` and `svd_s` report
+the call count and time inside the low-rank SVD helper, **already included**
+in modifier time.
 
 [`benchmark_mlx.py`](../tests/benchmark_mlx.py) times Heretic's `run()`
 from model construction through `save_adapter`, synchronizing at stage

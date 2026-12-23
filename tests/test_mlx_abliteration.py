@@ -135,7 +135,19 @@ def test_full_normalization_uses_torch_svd(paths: tuple[Path, Path]) -> None:
 
     model = make_model(paths)
     model.apply_lora(rank)
-    model.set_lora_factors(LAYER, COMPONENT, 0, lora_A.T.numpy(), lora_B.T.numpy())
+    model.abliterate_projection(
+        layer_index=LAYER,
+        component=COMPONENT,
+        module_index=0,
+        direction=direction,
+        weight=0.8,
+        row_normalization="full",
+        seed=12345,
+    )
+    adapter = model.get_layer_modules(LAYER)[COMPONENT][0]
+    np.testing.assert_array_equal(np.asarray(adapter.linear.weight), W0.numpy())
+    np.testing.assert_array_equal(np.asarray(adapter.lora_a), lora_A.T.numpy())
+    np.testing.assert_array_equal(np.asarray(adapter.lora_b), lora_B.T.numpy())
 
     torch.manual_seed(11)
     x = torch.randn(2, 3, W0.shape[1])

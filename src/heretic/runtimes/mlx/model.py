@@ -1177,8 +1177,10 @@ class MlxModel(ModelRuntime, ModifierRuntime):
         )
         assert self._lora_rank is not None
 
+        # Borrow the evaluated float32 buffer. Abliteration only reads the
+        # base weight; its in-place updates target a separate normalized tensor.
         base_weight = torch.from_numpy(
-            np.array(_dequantize_linear_weight(adapter.linear, expert_index))
+            np.asarray(_dequantize_linear_weight(adapter.linear, expert_index))
         )
         lora_a, lora_b = compute_abliteration_factors(
             base_weight=base_weight,
