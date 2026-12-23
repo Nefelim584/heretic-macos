@@ -213,6 +213,9 @@ For a local 4-bit MLX vs MPS comparison, run `tests/benchmark_mlx.py` with
 `--trials 3` in a fresh process for each runtime. See the
 [measurement protocol and results](../docs/mlx.md#4-bit-performance-on-apple-silicon).
 Full MLX runs report per-stage active memory separately from the process peak.
+Both modes report macOS power settings before and after the workload.
+Compare runs only when `power.status` is `matched` and the source and mode
+agree across runs. Full runs also report the generated token hash.
 It runs separately from the hash checks and never rewrites their baselines.
 
 

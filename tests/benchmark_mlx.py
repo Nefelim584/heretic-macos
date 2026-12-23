@@ -8,6 +8,8 @@ import ctypes
 import hashlib
 import json
 import os
+import re
+import subprocess
 import sys
 import tempfile
 from collections import defaultdict
@@ -79,6 +81,54 @@ def configuration(
     }
 
 
+def _pmset(query: str) -> str:
+    try:
+        return subprocess.check_output(
+            ["/usr/bin/pmset", "-g", query],
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+            text=True,
+            errors="replace",
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _parse_power(battery: str, live: str) -> dict[str, Any]:
+    source = re.search(r"Now drawing from '([^']+)'", battery)
+    # Keep macOS's actual field names: not all Macs expose the same modes.
+    modes = re.findall(
+        r"^[ \t]*((?:low|high)?powermode)[ \t]+(\d+)[ \t]*$", live, re.MULTILINE
+    )
+    return {
+        "source": source[1] if source else None,
+        "modes": {key: int(value) for key, value in modes},
+    }
+
+
+def _power_snapshot() -> dict[str, Any]:
+    return _parse_power(_pmset("batt"), _pmset("live"))
+
+
+def _power_report(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    sources = before["source"], after["source"]
+    first, last = before["modes"], after["modes"]
+    if (all(sources) and sources[0] != sources[1]) or any(
+        first[key] != last[key] for key in first.keys() & last.keys()
+    ):
+        status = "changed"
+    elif not all(sources) or not first or first != last:
+        status = "unknown"
+    else:
+        status = "matched"
+    if status != "matched":
+        print(
+            f"Warning: power conditions {status}; do not compare times.",
+            file=sys.stderr,
+        )
+    return {"before": before, "after": after, "status": status}
+
+
 def peak_footprint() -> int:
     # Darwin sys/resource.h, rusage_info_v4: UUID, 28 counters, lifetime
     # peak physical footprint, then six counters. RSS alone misses Metal.
@@ -102,7 +152,11 @@ def benchmark(settings: Settings, short: bool) -> None:
     if mlx:
         validate_mlx_preflight(settings)
         import mlx.core as mx
-        from mlx_lm.generate import PromptProcessingBatch, generation_stream
+        from mlx_lm.generate import (
+            GenerationBatch,
+            PromptProcessingBatch,
+            generation_stream,
+        )
         from mlx_lm.tuner.utils import load_adapters
 
         from heretic.runtimes.mlx import model as mlx_module
@@ -136,6 +190,7 @@ def benchmark(settings: Settings, short: bool) -> None:
             settings, SingleDatasetSpecification(**BAD, split="test[:2]")
         )
         sync()
+        before = _power_snapshot()
         for i in range(4):
             start = perf_counter()
             responses = model.get_responses(prompts, skip_special_tokens=True)
@@ -147,6 +202,7 @@ def benchmark(settings: Settings, short: bool) -> None:
                 f"{settings.runtime.value} {'warmup' if i == 0 else i}: {elapsed:.4f} s",
                 flush=True,
             )
+        print(json.dumps({"power": _power_report(before, _power_snapshot())}))
         return
 
     from heretic.main import run
@@ -154,7 +210,8 @@ def benchmark(settings: Settings, short: bool) -> None:
     # Setup, one block per trial, then restoration and export.
     blocks: list[dict[str, float]] = [defaultdict(float)]
     inputs: list[list[int]] = []
-    lengths: list[int] = []
+    outputs: list[list[int]] = []
+    batch_start = 0
     parameters: list[dict[str, Any]] = []
     scores: list[dict[str, float]] = []
     fast_resets: list[bool] = []
@@ -210,7 +267,7 @@ def benchmark(settings: Settings, short: bool) -> None:
 
             @wraps(original)
             def measured(*args, **kwargs):
-                nonlocal start, end, first, peak, probe
+                nonlocal start, end, first, peak, probe, batch_start
                 nonlocal baseline, latest, trial, best, selected
                 if stage == "reset" or (
                     stage == "export" and "evaluation" in blocks[-1]
@@ -219,6 +276,9 @@ def benchmark(settings: Settings, short: bool) -> None:
                     blocks.append(defaultdict(float))
                 if stage == "generation":
                     first = 0.0
+                    if mlx:
+                        batch_start = len(outputs)
+                        outputs.extend([] for _ in args[1])
                 # Evaluation contains KL and generation. Only reset the
                 # process-wide MLX counter on non-overlapping intervals.
                 measure_memory = mlx and stage != "evaluation"
@@ -273,7 +333,7 @@ def benchmark(settings: Settings, short: bool) -> None:
         if mlx:
             build_ids = mlx_module.MlxModel._build_prompt_ids
             transition = PromptProcessingBatch.generate
-            generate = mlx_module.MlxModel._generate_token_ids
+            next_tokens = GenerationBatch.next
 
             def record_ids(*args, **kwargs):
                 ids = build_ids(*args, **kwargs)
@@ -288,16 +348,20 @@ def benchmark(settings: Settings, short: bool) -> None:
                 first_forward()
                 return batch
 
-            def record_batch(*args, **kwargs):
-                tokens = generate(*args, **kwargs)
-                lengths.extend(map(len, tokens))
-                return tokens
+            def record_tokens(*args, **kwargs):
+                # Both the scheduler and the direct path yield the original
+                # row UID even when another sequence has already stopped.
+                responses = next_tokens(*args, **kwargs)
+                for response in responses:
+                    if response.finish_reason != "stop":
+                        outputs[batch_start + response.uid].append(response.token)
+                return responses
 
             stack.enter_context(patch.object(cls, "_build_prompt_ids", record_ids))
             stack.enter_context(
                 patch.object(PromptProcessingBatch, "generate", finish_prompt)
             )
-            stack.enter_context(patch.object(cls, "_generate_token_ids", record_batch))
+            stack.enter_context(patch.object(GenerationBatch, "next", record_tokens))
         else:
             torch_generate = Model.generate
 
@@ -321,7 +385,7 @@ def benchmark(settings: Settings, short: bool) -> None:
                 if decoding:
                     for row in result[:, ids.shape[1] :].tolist():
                         eos = model.tokenizer.eos_token_id
-                        lengths.append(row.index(eos) if eos in row else len(row))
+                        outputs.append(row[: row.index(eos)] if eos in row else row)
                 return batch, result
 
             stack.enter_context(patch.object(cls, "generate", record_torch))
@@ -335,7 +399,9 @@ def benchmark(settings: Settings, short: bool) -> None:
         measure(Evaluator, "__init__", "evaluation")
         measure(Evaluator, "get_scores", "evaluation")
         measure(cls, "save_adapter", "export")
+        before = _power_snapshot()
         run()
+        power = _power_report(before, _power_snapshot())
 
     n = settings.n_trials
     reuse = mlx and selected == n - 1
@@ -352,6 +418,7 @@ def benchmark(settings: Settings, short: bool) -> None:
     if len(fast_resets) != applications or not all(fast_resets):
         raise RuntimeError(f"Expected {applications} fast resets, got {fast_resets}")
     # Two training sets once, then KL and KeywordRate at baseline and per trial.
+    lengths = list(map(len, outputs))
     if len(inputs) != 16 * (n + 2) or len(lengths) != 8 * (n + 1) or not all(lengths):
         raise RuntimeError(
             f"Unexpected workload: {len(inputs)} prompts, responses {lengths}"
@@ -368,12 +435,16 @@ def benchmark(settings: Settings, short: bool) -> None:
         json.dumps(
             {
                 "runtime": settings.runtime.value,
+                "power": power,
                 "wall_s": end - start,
                 "stages_s": timings,
                 "peak_footprint_bytes": peak,
                 **({"mlx_active_memory": memory} if mlx else {}),
                 "input_ids_sha256": hashlib.sha256(
                     json.dumps(inputs).encode()
+                ).hexdigest(),
+                "output_ids_sha256": hashlib.sha256(
+                    json.dumps(outputs).encode()
                 ).hexdigest(),
                 "prompt_lengths": list(map(len, inputs)),
                 "output_lengths": lengths,

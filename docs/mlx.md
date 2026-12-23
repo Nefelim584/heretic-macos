@@ -209,6 +209,33 @@ artifacts matching `SHA256SUMS.mlx`. See [`tests/README.md`](../tests/README.md)
 
 ## 4-bit performance on Apple Silicon
 
+### Comparing generation paths on battery power
+
+The same benchmark ran the [three-trial workload](#three-trials-with-fast-reset)
+in two fresh MLX processes on the M1 Pro, using one converted Qwen3.5-4B
+checkpoint. Only the `src` revision changed. Both runs reported
+`Battery Power` and `lowpowermode 1` before and after the workload.
+
+| Metric | Scheduler (`fb0e468`) | Direct handoff (`9e5576a`) |
+|---|---:|---:|
+| Generation prefill (s) | 13.773 | 14.359 |
+| Decode (s) | 12.937 | 11.398 |
+| Generation total (s) | 26.711 | 25.756 |
+| Other work (s) | 34.159 | 29.347 |
+| Load through adapter export (s) | 60.869 | 55.103 |
+| Extra generation prefill memory (MiB) | 246.59 | 184.91 |
+| Peak process footprint (GiB) | 3.86 | 3.82 |
+
+**The memory reduction held:** direct handoff reduced peak active memory
+above prefill entry by 25.0%. Prefill took 4.2% longer in this pair, while
+prefill and decode together took 3.6% less time. Of the 5.77 s wall-time
+difference, 4.81 s was outside generation. One run per revision with
+matching power settings does not establish an end-to-end speedup.
+
+Input and output token hashes matched (80 prompts, 32 responses, 320 output
+tokens), as did the parameters and both scores for every trial. Both runs
+selected trial 3 and reproduced its logits exactly after adapter reload.
+
 ### Generation prefill for a fixed batch
 
 When all prompts fit one MLX-LM prefill batch, the decoder takes the
@@ -500,6 +527,15 @@ bench mlx "$mlx_path" --trials 3
 bench torch "$base" --trials 3
 ```
 
+Both benchmark modes sample `pmset -g batt` and `pmset -g live` outside
+the timed interval, without changing system settings. The full JSON and
+the final line of `--short` include `power.before`, `power.after` and
+`power.status`. Each snapshot records the source and raw mode fields
+reported by macOS. Compare timings only when both runs say `matched`
+**and** the snapshots agree across runs. `changed` flags a source or mode
+change; `unknown` means readings were incomplete. Endpoint samples cannot
+detect a temporary change between them or account for other applications.
+
 Omit `--trials` for a single trial with the current reset implementation.
 Use `--short` **instead of** `--trials` for the separate generation warmup
 and three repeats. The full-run JSON includes setup, each trial's parameters,
@@ -520,7 +556,9 @@ conversion. The split is approximate; there are no per-token barriers.
 Peak memory is Darwin's process-lifetime `ri_lifetime_max_phys_footprint`
 read at export, including startup, not the sum of RSS and GPU counters on
 unified memory. Compare input hashes, lengths and trial parameters before
-comparing times. Each full run checks finite, changed logits and adapter
+comparing times. For same-runtime changes, compare `output_ids_sha256`
+as well: this hashes the ordered generated token lists without stop tokens,
+not decoded text. Each full run checks finite, changed logits and adapter
 reload against the evaluated trial (`atol=1e-4`, `rtol=0`).
 
 MLX full runs also report `mlx_active_memory`. For each measured stage,
