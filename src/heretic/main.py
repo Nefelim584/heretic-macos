@@ -765,7 +765,9 @@ def run():
         print("* Resetting model...")
         modifier.reset_model(ctx)
         print(f"* Modifying model using {modifier_name}...")
-        modifier.modify_model(ctx, parameters)
+        diagnostics = modifier.modify_model(ctx, parameters)
+        if diagnostics is not None:
+            trial.set_user_attr("modifier_diagnostics", diagnostics)
         print("* Evaluating...")
         scores = evaluator.get_scores()
         objective_values = evaluator.get_objective_values(scores)

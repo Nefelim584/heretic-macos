@@ -170,8 +170,8 @@ class ModifierRuntime(Protocol):
         weight: float,
         row_normalization: str,
         seed: int,
-    ) -> None:
-        """Write the abliteration update for one projection into its adapter.
+    ) -> float | None:
+        """Write the abliteration update and return its optional relative compression error.
 
         ``direction`` is a residual vector or a column basis of shape
         ``[hidden, k]``, ``weight`` the ablation strength, ``row_normalization``

@@ -309,6 +309,44 @@ The selected row normalization and LoRA compression then work as above.
 The CPU implementation uses a thin SVD of centered good activations rather
 than forming or inverting a dense covariance matrix.
 
+#### Automatic rank selection
+
+Set `k = "auto"` under `[modifier.SVDAbliteration]` to choose the subspace
+dimension independently per decoder layer instead of using a fixed `k`:
+
+```toml
+k = "auto"
+energy_threshold = 0.9
+k_max = 8
+```
+
+For each layer, Heretic computes the full thin SVD in the active space (ordinary
+or whitened) and accumulates the squared singular values against total energy
+$\|D\|_F^2$ across the entire spectrum, including the tail beyond `k_max` and
+below the numerical rank. It picks the smallest `k` up to
+$\min(\text{numerical\_rank}, k_{\max})$ that covers at least
+`energy_threshold`, never including null-space directions:
+
+- **`threshold`**: reached `energy_threshold` cleanly.
+- **`tie_expanded`**: the threshold fell inside a group of equal singular values
+  (within the matrix-rank tolerance), so the whole tied block was taken to avoid
+  an arbitrary rotation.
+- **`tie_capped`**: the cap $\min(\text{numerical\_rank}, k_{\max})$ split a
+  tied block, so selection stopped before that block (possibly at `k = 0`).
+- **`k_max`** / **`numerical_rank`**: the threshold could not be reached within
+  the cap or numerical rank.
+- **`zero_signal`**: numerical rank is `0`; the layer is left untouched. If
+  every layer resolves to `k = 0`, initialization aborts before creating
+  adapters.
+
+For `none` and `pre`, the shared LoRA rank is $\max_\ell k_\ell$ and layers with
+smaller $k_\ell$ are zero-padded rather than truncated. For `full`, the LoRA
+rank remains `full_normalization_lora_rank` independently of $k_\ell$, and each
+projection's actual relative Frobenius compression error
+$\|\Delta - BA\|_F / \|\Delta\|_F$ is saved in the trial's
+`modifier_diagnostics`. Each layer's `k`, `numerical_rank`, `energy_fraction`,
+and `reason` are recorded in the trial's saved parameters.
+
 
 ## Reproducibility and the Heretic Grimoire
 

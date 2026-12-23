@@ -73,10 +73,13 @@ class Modifier(Plugin, ABC, Generic[Parameters]):
         """
 
     @abstractmethod
-    def modify_model(self, ctx: Context, parameters: Parameters) -> None:
+    def modify_model(
+        self, ctx: Context, parameters: Parameters
+    ) -> dict[str, Any] | None:
         """
         Modify the model (obtainable via `ctx.get_model()`)
         according to the provided parameters.
+        Optionally return JSON-serializable diagnostics for the trial journal.
         """
 
     @abstractmethod

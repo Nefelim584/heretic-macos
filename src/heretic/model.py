@@ -631,7 +631,7 @@ class Model(ModelRuntime, ModifierRuntime):
         weight: float,
         row_normalization: str,
         seed: int,
-    ) -> None:
+    ) -> float | None:
         # Guard against calling this method at the wrong time.
         assert isinstance(self.model, PeftModel)
 
@@ -657,7 +657,7 @@ class Model(ModelRuntime, ModifierRuntime):
         # Flatten weight matrix to (out_features, in_features).
         W = W.view(W.shape[0], -1)
 
-        lora_A, lora_B = compute_abliteration_factors(
+        lora_A, lora_B, error = compute_abliteration_factors(
             base_weight=W,
             direction=v,
             weight=weight,
@@ -673,6 +673,7 @@ class Model(ModelRuntime, ModifierRuntime):
         weight_B = cast(Tensor, module.lora_B["default"].weight)
         weight_A.data = lora_A.to(weight_A.dtype)
         weight_B.data = lora_B.to(weight_B.dtype)
+        return error
 
     def ara_projection(
         self,

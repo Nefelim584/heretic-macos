@@ -36,8 +36,8 @@ def compute_abliteration_factors(
     rank: int,
     seed: int,
     backend: Backend,
-) -> tuple[Tensor, Tensor]:
-    """Return ``(lora_A, lora_B)`` for one projection.
+) -> tuple[Tensor, Tensor, float | None]:
+    """Return the two factors and, for full subspace updates, compression error.
 
     ``base_weight`` must be a 2-D float32 tensor of shape
     ``(out_features, in_features)``; ``direction`` is a unit vector
@@ -107,4 +107,20 @@ def compute_abliteration_factors(
         lora_B = U @ torch.diag(sqrt_S)
         lora_A = torch.diag(sqrt_S) @ Vh
 
-    return lora_A, lora_B
+        if direction.ndim == 2:
+            # Measure the actual randomized approximation, not the theoretical
+            # tail of an exact SVD. Reuse the private delta buffer for the residual.
+            norm = LA.vector_norm(W)
+            W.addmm_(lora_B, lora_A, alpha=-1)
+            error = float(LA.vector_norm(W) / norm) if norm > 0 else 0.0
+            return lora_A, lora_B, error
+    if row_normalization != "full" and rank != lora_A.shape[0]:
+        padding = rank - lora_A.shape[0]
+        if padding < 0:
+            raise ValueError(
+                f"Adapter rank {rank} cannot hold {lora_A.shape[0]} directions"
+            )
+        lora_A = F.pad(lora_A, (0, 0, 0, padding))
+        lora_B = F.pad(lora_B, (0, padding))
+
+    return lora_A, lora_B, None

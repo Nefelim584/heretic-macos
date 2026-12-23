@@ -1227,7 +1227,7 @@ class MlxModel(ModelRuntime, ModifierRuntime):
         weight: float,
         row_normalization: str,
         seed: int,
-    ) -> None:
+    ) -> float | None:
         """Write the abliteration update for one projection into its adapter."""
         adapter, expert_index = self._resolve_adapter_target(
             layer_index, component, module_index
@@ -1239,7 +1239,7 @@ class MlxModel(ModelRuntime, ModifierRuntime):
         base_weight = torch.from_numpy(
             np.asarray(_dequantize_linear_weight(adapter.linear, expert_index))
         )
-        lora_a, lora_b = compute_abliteration_factors(
+        lora_a, lora_b, error = compute_abliteration_factors(
             base_weight=base_weight,
             direction=direction,
             weight=weight,
@@ -1249,6 +1249,7 @@ class MlxModel(ModelRuntime, ModifierRuntime):
             backend=self.backend,
         )
         self._write_peft_factors(adapter, expert_index, lora_a, lora_b)
+        return error
 
     def ara_projection(
         self,
