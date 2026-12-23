@@ -58,6 +58,55 @@ def test_batched_generation_matches_single(mlx_model: MlxModel) -> None:
     assert any(response.strip() for response in batched)
 
 
+@pytest.mark.parametrize("size", [1, 3, 8, 9])
+def test_generation_tokens_match_scheduler(mlx_model: MlxModel, size: int) -> None:
+    prompts = (PROMPTS * 3)[:size]
+    ids = mlx_model._build_prompt_ids(prompts)
+    expected = batch_generate(
+        mlx_model.model,
+        mlx_model.tokenizer,
+        ids,
+        max_tokens=mlx_model.max_response_length,
+        return_token_ids=True,
+    )
+    assert mlx_model._generate_token_ids(ids) == expected.token_ids
+
+
+@pytest.mark.parametrize("length", [1, 2049, 2050])
+def test_generation_prefill_boundaries(mlx_model: MlxModel, length: int) -> None:
+    ids = [[2] * length, [3, 4, 5]]
+    expected = batch_generate(
+        mlx_model.model,
+        mlx_model.tokenizer,
+        ids,
+        max_tokens=mlx_model.max_response_length,
+        return_token_ids=True,
+    )
+    assert mlx_model._generate_token_ids(ids) == expected.token_ids
+
+
+def test_generation_preserves_order_after_early_stop(mlx_model: MlxModel) -> None:
+    # Vary the final token so only some rows stop on the first step.
+    ids = [row + [i] for i, row in enumerate(mlx_model._build_prompt_ids(PROMPTS), 2)]
+    original = mlx_model.tokenizer.eos_token_ids
+    try:
+        mlx_model.tokenizer._eos_token_ids = set()
+        first = mlx_model._generate_token_ids(ids)
+        mlx_model.tokenizer._eos_token_ids = {first[1][0]}
+        expected = batch_generate(
+            mlx_model.model,
+            mlx_model.tokenizer,
+            ids,
+            max_tokens=mlx_model.max_response_length,
+            return_token_ids=True,
+        )
+        actual = mlx_model._generate_token_ids(ids)
+    finally:
+        mlx_model.tokenizer._eos_token_ids = original
+    assert actual[1] == [] and any(actual)
+    assert actual == expected.token_ids
+
+
 def test_generation_respects_stop_tokens(mlx_model: MlxModel) -> None:
     prompt_ids = mlx_model._build_prompt_ids([PROMPTS[0]])
     result = batch_generate(

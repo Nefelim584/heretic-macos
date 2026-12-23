@@ -273,7 +273,7 @@ def benchmark(settings: Settings, short: bool) -> None:
         if mlx:
             build_ids = mlx_module.MlxModel._build_prompt_ids
             transition = PromptProcessingBatch.generate
-            generate = mlx_module.batch_generate
+            generate = mlx_module.MlxModel._generate_token_ids
 
             def record_ids(*args, **kwargs):
                 ids = build_ids(*args, **kwargs)
@@ -289,18 +289,15 @@ def benchmark(settings: Settings, short: bool) -> None:
                 return batch
 
             def record_batch(*args, **kwargs):
-                result = generate(*args, **kwargs)
-                assert result.token_ids is not None
-                lengths.extend(map(len, result.token_ids))
-                return result
+                tokens = generate(*args, **kwargs)
+                lengths.extend(map(len, tokens))
+                return tokens
 
             stack.enter_context(patch.object(cls, "_build_prompt_ids", record_ids))
             stack.enter_context(
                 patch.object(PromptProcessingBatch, "generate", finish_prompt)
             )
-            stack.enter_context(
-                patch.object(mlx_module, "batch_generate", record_batch)
-            )
+            stack.enter_context(patch.object(cls, "_generate_token_ids", record_batch))
         else:
             torch_generate = Model.generate
 

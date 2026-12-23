@@ -209,6 +209,42 @@ artifacts matching `SHA256SUMS.mlx`. See [`tests/README.md`](../tests/README.md)
 
 ## 4-bit performance on Apple Silicon
 
+### Generation prefill for a fixed batch
+
+When all prompts fit one MLX-LM prefill batch, the decoder takes the
+prepared cache directly instead of copying and filtering every row. Standard
+KV caches allocate at most the longest prompt plus the response limit per
+growth step. Larger batches (over eight prompts), multi-step prefill and
+single-token prompts keep the continuous scheduler. Prompt order, right
+padding, greedy sampling and EOS handling are unchanged.
+
+**Paired comparison.** On the same loaded Qwen3.5-4B 4-bit base, the second
+generation batch had 32 and 36 input tokens and ten new tokens per row.
+After warming up both paths, six measurements per path alternated in
+ABBA order. Medians include chat formatting and synchronize at the first
+sample. Memory is the active MLX peak above batch entry, not process RSS.
+
+| Batch of two | Continuous scheduler | Direct handoff |
+|---|---:|---:|
+| Generation prefill (ms) | 723.41 | 697.01 |
+| Whole response batch (ms) | 1500.99 | 1370.34 |
+| Extra prefill memory (MiB) | 246.56 | 180.64 |
+
+Across all eight generation prompts on the base model, first-token log
+probabilities matched byte for byte and all 80 generated token IDs matched.
+
+**Three-trial check.** Relative to the [trial reuse run](#reusing-the-selected-mlx-trial),
+peak extra generation prefill memory fell from 242.23 to 186.04 MiB (−23.2%).
+Peak process footprint was 3.81 GiB versus 4.12 GiB. Input IDs, lengths,
+parameters, all six scores and the selected trial (3) matched. The reloaded
+adapter reproduced all eight KL logit vectors exactly.
+
+Wall time was **76.04 s versus 33.80 s**. This was not a controlled timing
+comparison: even unchanged KL prefill took 15.90 s versus 5.84 s and SVD
+took 12.65 s versus 6.68 s. Immediately after the run, macOS reported
+battery power and Low Power Mode. Only the paired measurements above
+isolate the generation change; they do not establish an end-to-end speedup.
+
 ### Reusing the selected MLX trial
 
 One run of the [three-trial workload](#three-trials-with-fast-reset) on

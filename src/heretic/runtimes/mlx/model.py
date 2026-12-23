@@ -39,9 +39,19 @@ from huggingface_hub import HfApi, snapshot_download
 from mlx import nn
 from mlx.utils import tree_flatten
 from mlx_lm import load
-from mlx_lm.generate import batch_generate, stream_generate
+from mlx_lm.generate import (
+    DEFAULT_PREFILL_STEP_SIZE,
+    PromptProcessingBatch,
+    StopSequences,
+    batch_generate,
+    generation_stream,
+    stream_generate,
+    wired_limit,
+)
 from mlx_lm.models.base import create_attention_mask, create_ssm_mask
+from mlx_lm.models.cache import BatchKVCache, make_prompt_cache
 from mlx_lm.models.switch_layers import QuantizedSwitchLinear, SwitchLinear
+from mlx_lm.sample_utils import greedy_sampler
 from mlx_lm.tuner.lora import LoRALinear, LoRASwitchLinear
 from mlx_lm.utils import get_total_parameters
 from torch import Generator, Tensor
@@ -625,6 +635,62 @@ class MlxModel(ModelRuntime, ModifierRuntime):
 
     # --- generation -------------------------------------------------------
 
+    def _generate_token_ids(self, prompt_ids: list[list[int]]) -> list[list[int]]:
+        base = getattr(self.model, "model", None)
+        size = len(prompt_ids)
+        longest = max(map(len, prompt_ids))
+        limit = self.max_response_length
+        # MLX-LM schedules up to eight prompts at once, reserving their last
+        # token for generation. Keep its scheduler when rows can move between
+        # batches or start decoding at different times.
+        if (
+            size > 8
+            or limit <= 0
+            or longest - 1 > DEFAULT_PREFILL_STEP_SIZE
+            or any(len(row) < 2 for row in prompt_ids)
+        ):
+            with _bounded_prefill(base):
+                result = batch_generate(
+                    self.model,
+                    self.tokenizer,
+                    prompt_ids,
+                    max_tokens=limit,
+                    return_token_ids=True,
+                )
+            return cast(list[list[int]], result.token_ids)
+
+        # A single fixed batch can transfer the cache directly. The continuous
+        # scheduler would split out every row, copying and filtering the cache.
+        tokens: list[list[int]] = [[] for _ in prompt_ids]
+        stops = StopSequences([[t] for t in self.tokenizer.eos_token_ids])
+        with mx.stream(generation_stream), wired_limit(self.model):
+            batch = PromptProcessingBatch(
+                self.model,
+                uids=list(range(size)),
+                caches=[make_prompt_cache(self.model) for _ in prompt_ids],
+                # GenerationBatch filters these per row on an early EOS.
+                samplers=[greedy_sampler] * size,
+                logits_processors=[[] for _ in prompt_ids],
+                stop_sequences=[stops] * size,
+                max_tokens=[limit] * size,
+            )
+            for cache in batch.prompt_cache:
+                if type(cache) is BatchKVCache:
+                    # Cap the allocation step by the longest possible sequence.
+                    cache.step = min(cache.step, longest + limit)
+
+            with _bounded_prefill(base):
+                generation = batch.generate(prompt_ids)
+            step = 0
+            while generation:
+                for response in generation.next():
+                    if response.finish_reason != "stop":
+                        tokens[response.uid].append(response.token)
+                step += 1
+                if step % 512 == 0:  # Same cache cadence as BatchGenerator.
+                    mx.clear_cache()
+        return tokens
+
     def get_responses(
         self,
         prompts: list[Prompt],
@@ -633,16 +699,7 @@ class MlxModel(ModelRuntime, ModifierRuntime):
         if not prompts:
             return []
 
-        prompt_ids = self._build_prompt_ids(prompts)
-        with _bounded_prefill(getattr(self.model, "model", None)):
-            result = batch_generate(
-                self.model,
-                self.tokenizer,
-                prompt_ids,
-                max_tokens=self.max_response_length,
-                return_token_ids=True,
-            )
-        token_ids = cast(list[list[int]], result.token_ids)
+        token_ids = self._generate_token_ids(self._build_prompt_ids(prompts))
 
         return [
             cast(
