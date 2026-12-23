@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2025-2026  Philipp Emanuel Weidmann <pew@worldwidemann.com> + contributors
 
+import json
+
+import optuna
 import pytest
 import torch
 import torch.nn.functional as F
@@ -9,14 +12,21 @@ from torch import Tensor
 
 from heretic.abliteration_math import compute_abliteration_factors
 from heretic.backends import CpuBackend
+from heretic.config import InitOnlySettings, RuntimeKind
+from heretic.modifier import validate_modifiers
 from heretic.modifiers.svd_abliteration import (
     LayerDecision,
     Parameters,
     Settings,
+    SVDAbliteration,
     _AutoRank,
     _layer_basis,
+    _LRUCache,
+    _tensor_fingerprint,
     _whitened_layer_basis,
 )
+from heretic.plugin import Context
+from heretic.utils import Prompt, generate_config_toml, generate_reproduce_json
 
 
 def test_shift_is_not_centered_away() -> None:
@@ -309,3 +319,348 @@ def test_parameters_roundtrip_and_presentation() -> None:
     assert Parameters.from_dict(params.to_dict()) == params
     assert params.to_presentation_dict()["layers"] == "1, 0"
     assert "whitening_regularization" not in params.to_dict()
+
+
+@pytest.mark.parametrize(
+    "kwargs,match",
+    [
+        ({"k": 2, "energy_threshold": 0.9}, "energy_threshold"),
+        ({"k": 2, "k_max": 4}, "k_max"),
+        ({"k": (1, 4), "energy_threshold": (0.7, 0.9)}, "energy_threshold"),
+        ({"whitening": False, "whitening_regularization": 0.01}, "whitening"),
+        (
+            {"row_normalization": "none", "full_normalization_lora_rank": 3},
+            "full_normalization_lora_rank",
+        ),
+        (
+            {"row_normalization": "pre", "full_normalization_lora_rank": (2, 4)},
+            "full_normalization_lora_rank",
+        ),
+        ({"k": (4, 2)}, "lower bound"),
+        ({"k": "auto", "energy_threshold": (0.9, 0.5)}, "lower bound"),
+        ({"k": "auto", "k_max": (5, 2)}, "lower bound"),
+        ({"weight": (2.0, 0.5)}, "lower bound"),
+        ({"whitening": True, "whitening_regularization": (0.5, 0.01)}, "lower bound"),
+        (
+            {"row_normalization": "full", "full_normalization_lora_rank": (5, 2)},
+            "lower bound",
+        ),
+        ({"layer_range": (2, 2)}, "layer_range"),
+        ({"layer_range": (3, 1)}, "layer_range"),
+    ],
+)
+def test_incompatible_and_inverted_settings_rejected(kwargs, match: str) -> None:
+    with pytest.raises(ValidationError, match=match):
+        Settings(**kwargs)
+
+
+def test_validate_modifiers_rejects_incompatible_config_before_model_load() -> None:
+    bad_settings = InitOnlySettings.model_validate(
+        {
+            "runtime": RuntimeKind.TORCH,
+            "model": "does-not-exist-locally",
+            "modifiers": [
+                {"plugin": "heretic.modifiers.svd_abliteration.SVDAbliteration"}
+            ],
+            "modifier": {
+                "SVDAbliteration": {
+                    "k": 2,
+                    "energy_threshold": 0.9,
+                }
+            },
+        }
+    )
+    with pytest.raises(ValidationError, match="energy_threshold"):
+        validate_modifiers(bad_settings)
+
+
+class _StubModel:
+    def __init__(self, n_layers: int = 4, hidden: int = 12, seed: int = 18) -> None:
+        self.n_layers = n_layers
+        self.hidden = hidden
+        self._gen = torch.Generator().manual_seed(seed)
+        self.residual_calls = 0
+        self.mean_calls = 0
+        self.applied_ranks: list[int] = []
+        self._cache: dict[tuple[str, ...], Tensor] = {}
+
+    def get_layers(self) -> list[int]:
+        return list(range(self.n_layers))
+
+    def get_layer_modules(self, layer_index: int) -> dict[str, list[object]]:
+        class _Proj:
+            in_features = self.hidden
+            out_features = self.hidden
+
+        return {"attn.o_proj": [_Proj()]}
+
+    def get_residuals_batched(self, prompts: list[Prompt]) -> Tensor:
+        self.residual_calls += 1
+        key = tuple(p.user for p in prompts)
+        if key not in self._cache:
+            # Shape: (batch, n_layers + 1, hidden), distinct per prompt & layer.
+            self._cache[key] = torch.randn(
+                len(prompts),
+                self.n_layers + 1,
+                self.hidden,
+                generator=self._gen,
+            )
+        return self._cache[key]
+
+    def get_residuals_mean(self, prompts: list[Prompt]) -> Tensor:
+        self.mean_calls += 1
+        return self.get_residuals_batched(prompts).mean(dim=0)
+
+    def apply_lora(self, lora_rank: int) -> None:
+        self.applied_ranks.append(lora_rank)
+
+    def reset_model(self) -> bool:
+        return True
+
+
+def _make_stub_modifier(
+    tmp_path,
+    modifier_cfg: dict,
+    *,
+    model: _StubModel | None = None,
+) -> tuple[SVDAbliteration, Context, _StubModel]:
+    good = tmp_path / "good.txt"
+    bad = tmp_path / "bad.txt"
+    good.write_text("\n".join(f"g{i}" for i in range(6)) + "\n")
+    bad.write_text("\n".join(f"b{i}" for i in range(6)) + "\n")
+    full_cfg = {
+        "good_prompts": {"dataset": str(good)},
+        "bad_prompts": {"dataset": str(bad)},
+        **modifier_cfg,
+    }
+    heretic_settings = InitOnlySettings.model_validate(
+        {
+            "runtime": RuntimeKind.TORCH,
+            "model": "stub-model",
+            "seed": 12345,
+            "modifiers": [
+                {"plugin": "heretic.modifiers.svd_abliteration.SVDAbliteration"}
+            ],
+            "modifier": {"SVDAbliteration": full_cfg},
+        }
+    )
+    stub = model or _StubModel()
+    ctx = Context(heretic_settings, stub)
+    mod = SVDAbliteration(
+        heretic_settings=heretic_settings,
+        settings=Settings.model_validate(full_cfg),
+    )
+    mod.init(ctx)
+    return mod, ctx, stub
+
+
+@pytest.mark.parametrize(
+    "cfg,expected_trial_keys",
+    [
+        (
+            {"search": True},
+            {"start_layer_index", "end_layer_index", "weight", "k"},
+        ),
+        (
+            {
+                "search": True,
+                "k": "auto",
+                "whitening": True,
+                "row_normalization": "full",
+            },
+            {
+                "start_layer_index",
+                "end_layer_index",
+                "weight",
+                "energy_threshold",
+                "k_max",
+                "whitening_regularization",
+                "full_normalization_lora_rank",
+            },
+        ),
+        (
+            {"search": True, "k": 2, "weight": 0.8, "layer_range": (0, 2)},
+            set(),
+        ),
+        (
+            {"weight": (0.5, 1.5)},
+            {"weight"},
+        ),
+    ],
+)
+def test_optuna_active_parameter_separation(
+    tmp_path, cfg: dict, expected_trial_keys: set[str]
+) -> None:
+    mod, ctx, stub = _make_stub_modifier(tmp_path, cfg)
+    init_residual_calls = stub.residual_calls
+    init_mean_calls = stub.mean_calls
+
+    study = optuna.create_study(sampler=optuna.samplers.TPESampler(seed=12345))
+    for _ in range(3):
+        trial = study.ask()
+        params = mod.suggest_parameters(ctx, trial)
+        assert set(trial.params.keys()) == expected_trial_keys
+        study.tell(trial, params.weight)
+
+    # Activations must only be extracted once in init, never inside trials.
+    assert stub.residual_calls == init_residual_calls
+    assert stub.mean_calls == init_mean_calls
+
+
+def test_svd_cache_reuse_invalidation_bounds_and_study_isolation(tmp_path) -> None:
+    # 1. Reuse across trials with unchanged data/transform; invalidate on alpha or data change.
+    mod, _, _ = _make_stub_modifier(
+        tmp_path,
+        {
+            "search": True,
+            "k": "auto",
+            "whitening": True,
+            "whitening_regularization": 0.05,
+        },
+    )
+    b1, _ = mod._resolve_bases(
+        start_layer=0,
+        end_layer=4,
+        k="auto",
+        energy_threshold=0.8,
+        k_max=4,
+        regularization=0.05,
+    )
+    misses_after_first = mod._cache.misses
+    hits_after_first = mod._cache.hits
+
+    # Different energy_threshold / k_max with same alpha -> 100% spectrum cache hit.
+    b2, _ = mod._resolve_bases(
+        start_layer=0,
+        end_layer=4,
+        k="auto",
+        energy_threshold=0.9,
+        k_max=3,
+        regularization=0.05,
+    )
+    assert mod._cache.misses == misses_after_first
+    assert mod._cache.hits == hits_after_first + 4
+    assert len(b1) == len(b2) == 4
+
+    # Different alpha -> spectrum cache miss, but background metric cache HIT.
+    hits_before_alpha = mod._cache.hits
+    misses_before_alpha = mod._cache.misses
+    mod._resolve_bases(
+        start_layer=0,
+        end_layer=4,
+        k="auto",
+        energy_threshold=0.9,
+        k_max=3,
+        regularization=0.2,
+    )
+    assert mod._cache.misses == misses_before_alpha + 4
+    assert mod._cache.hits == hits_before_alpha + 4
+
+    # Changed data fingerprint -> cache miss (never reuses stale spectrum).
+    mod._data_fingerprint = _tensor_fingerprint(torch.ones(2, 2), whitening=True)
+    misses_before_fp = mod._cache.misses
+    mod._resolve_bases(
+        start_layer=0,
+        end_layer=1,
+        k="auto",
+        energy_threshold=0.9,
+        k_max=3,
+        regularization=0.05,
+    )
+    assert mod._cache.misses > misses_before_fp
+
+    # 2. Byte-bounded LRU eviction.
+    cache = _LRUCache(max_bytes=100)
+    cache.put("a", "va", 60)
+    cache.put("b", "vb", 60)
+    assert cache.bytes_used == 60
+    assert cache.evictions == 1
+    assert cache.get("a") is None
+    assert cache.get("b") == "vb"
+    # Entry larger than max_bytes is never stored and does not corrupt budget.
+    cache.put("huge", "vh", 200)
+    assert cache.bytes_used == 60
+
+    # 3. Separate modifier instances do not share cache state across studies.
+    mod_a, _, _ = _make_stub_modifier(
+        tmp_path, {"search": True}, model=_StubModel(seed=1)
+    )
+    mod_b, _, _ = _make_stub_modifier(
+        tmp_path, {"search": True}, model=_StubModel(seed=1)
+    )
+    mod_a._resolve_bases(
+        start_layer=0,
+        end_layer=2,
+        k=2,
+        energy_threshold=None,
+        k_max=None,
+        regularization=None,
+    )
+    assert mod_a._cache.bytes_used > 0
+    assert mod_b._cache.bytes_used == 0 and mod_b._cache.hits == 0
+
+
+def test_config_toml_and_reproduce_json_roundtrip(tmp_path) -> None:
+    mod, _, _ = _make_stub_modifier(
+        tmp_path,
+        {
+            "search": True,
+            "k": "auto",
+            "energy_threshold": (0.7, 0.95),
+            "k_max": (2, 5),
+            "weight": (0.5, 1.5),
+            "whitening": True,
+            "whitening_regularization": (0.001, 0.1),
+            "row_normalization": "full",
+            "full_normalization_lora_rank": (2, 4),
+        },
+    )
+    mod.write_settings_to_config("modifier", None)
+    toml_str = generate_config_toml(mod.heretic_settings)
+    assert 'k = "auto"' in toml_str
+    assert "search = true" in toml_str
+
+    trial = optuna.trial.create_trial(
+        values=[0.1],
+        user_attrs={
+            "parameters": Parameters(
+                k="auto",
+                weight=0.9,
+                row_normalization="full",
+                lora_rank=3,
+                start_layer_index=1,
+                end_layer_index=4,
+                whitening_regularization=0.02,
+                energy_threshold=0.85,
+                k_max=4,
+                layers=[
+                    {
+                        "k": 2,
+                        "numerical_rank": 6,
+                        "energy_fraction": 0.9,
+                        "reason": "threshold",
+                    }
+                ]
+                * 3,
+            ).to_dict(),
+            "scores": [],
+        },
+    )
+    payload = json.loads(
+        generate_reproduce_json(
+            mod.heretic_settings,
+            trial,
+            timestamp="2026-12-23T00:00:00",
+            uploaded_model_hashes={},
+            include_system_information=False,
+        )
+    )
+    restored_settings = Settings.model_validate(
+        payload["settings"]["modifier"]["SVDAbliteration"]
+    )
+    assert restored_settings == mod.settings
+    restored_params = Parameters.from_dict(payload["parameters"])
+    assert restored_params.start_layer_index == 1
+    assert restored_params.end_layer_index == 4
+    assert restored_params.lora_rank == 3
+    assert len(restored_params.layers or []) == 3

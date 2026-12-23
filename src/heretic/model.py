@@ -408,6 +408,13 @@ class Model(ModelRuntime, ModifierRuntime):
             print(f"  * [bold]{component}[/]: [bold]{count}[/] modules total")
 
     def apply_lora(self, lora_rank: int):
+        if isinstance(self.model, PeftModel):
+            if self.peft_config.r == lora_rank:
+                self._zero_lora_weights()
+                return
+            # Unwrap existing adapters without mutating base weights when rank changes.
+            self.model = cast(PreTrainedModel, self.model.unload())
+
         # Guard against calling this method at the wrong time.
         assert isinstance(self.model, PreTrainedModel)
 

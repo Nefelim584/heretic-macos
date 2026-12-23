@@ -347,6 +347,49 @@ $\|\Delta - BA\|_F / \|\Delta\|_F$ is saved in the trial's
 `modifier_diagnostics`. Each layer's `k`, `numerical_rank`, `energy_fraction`,
 and `reason` are recorded in the trial's saved parameters.
 
+#### Optuna hyperparameter search
+
+Set `search = true` (or pass `[min, max]` ranges for individual parameters)
+under `[modifier.SVDAbliteration]` and raise `n_trials` to optimize SVD
+abliteration with Optuna instead of running a single fixed trial:
+
+```toml
+modifiers = [{ plugin = "heretic.modifiers.svd_abliteration.SVDAbliteration" }]
+n_trials = 20
+
+[modifier.SVDAbliteration]
+search = true
+k = "auto"
+whitening = true
+row_normalization = "full"
+```
+
+Active parameters are strictly separated by mode, and incompatible settings are
+rejected before model weights are loaded:
+
+- **Fixed `k` mode** (`k = 2` or `k = [1, 8]`): `energy_threshold` and `k_max`
+  are forbidden.
+- **Auto `k` mode** (`k = "auto"`): searches `energy_threshold` (default
+  `[0.5, 0.99]`) and `k_max` (default `[1, 8]`).
+- **Whitening** (`whitening = true`): searches `whitening_regularization` on a
+  log scale (default `[1e-4, 1.0]`); setting `whitening_regularization` with
+  `whitening = false` is rejected.
+- **Full row normalization** (`row_normalization = "full"`): searches
+  `full_normalization_lora_rank` (default `[1, 8]`); setting it with `none` or
+  `pre` is rejected.
+- **Layer range and strength**: `layer_range` defaults to `"search"` when
+  `search = true` (sampling `start_layer_index` and `end_layer_index` with
+  non-empty static bounds, or `"all"` / `[start, end]`) and `weight` defaults to
+  `[0.25, 2.0]`. Any parameter can be pinned to a scalar or given custom
+  `[low, high]` bounds.
+
+Activations are extracted once on CPU outside the trial loop. Per-layer SVD
+decompositions are cached per study in an instance-local byte-bounded LRU cache
+(64 MiB default) keyed by a fingerprint of the source activations, layer index,
+and `whitening_regularization`, so cache state never leaks across studies.
+Each trial records its resolved parameters, `lora_rank`, layer range, and
+per-layer `k` decisions in the Optuna journal and `reproduce.json`.
+
 
 ## Reproducibility and the Heretic Grimoire
 

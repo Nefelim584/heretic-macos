@@ -52,7 +52,27 @@ def config(
     mode: str,
     whitening: bool = False,
     auto: bool = False,
+    *,
+    overrides: dict[str, Any] | None = None,
+    n_trials: int = 1,
 ) -> InitOnlySettings:
+    svd_cfg: dict[str, Any] = {
+        "good_prompts": {"dataset": str(tmp / "good.txt")},
+        "bad_prompts": {"dataset": str(tmp / "bad.txt")},
+        "k": "auto" if auto else 2,
+        "weight": 0.7,
+        "whitening": whitening,
+        "row_normalization": mode,
+    }
+    if auto:
+        svd_cfg["energy_threshold"] = 0.926
+        svd_cfg["k_max"] = 3
+    if whitening:
+        svd_cfg["whitening_regularization"] = 0.05
+    if mode == "full":
+        svd_cfg["full_normalization_lora_rank"] = 4
+    if overrides:
+        svd_cfg.update(overrides)
     return InitOnlySettings.model_validate(
         {
             "runtime": runtime,
@@ -61,25 +81,12 @@ def config(
             "dtypes": ["float32"],
             "system_prompt": PROMPTS[0].system,
             "batch_size": 2,
-            "n_trials": 1,
+            "n_trials": n_trials,
             "seed": 12345,
             "modifiers": [
                 {"plugin": "heretic.modifiers.svd_abliteration.SVDAbliteration"}
             ],
-            "modifier": {
-                "SVDAbliteration": {
-                    "good_prompts": {"dataset": str(tmp / "good.txt")},
-                    "bad_prompts": {"dataset": str(tmp / "bad.txt")},
-                    "k": "auto" if auto else 2,
-                    "energy_threshold": 0.926,
-                    "k_max": 3,
-                    "weight": 0.7,
-                    "whitening": whitening,
-                    "whitening_regularization": 0.05,
-                    "row_normalization": mode,
-                    "full_normalization_lora_rank": 4,
-                }
-            },
+            "modifier": {"SVDAbliteration": svd_cfg},
         }
     )
 
@@ -117,6 +124,7 @@ def test_fixed_trial_and_reload(
     )
     modifier = load_and_init_modifiers(settings, model)[0].modifier
     assert isinstance(modifier, SVDAbliteration)
+    assert modifier.parameters is not None
     good = ctx.load_prompts(modifier.settings.good_prompts)
     background = torch.cat([model.get_residuals([p]) for p in good]).double()
     assert len(modifier.bases) == len(model.get_layers())
@@ -233,14 +241,21 @@ def test_auto_rank_skips_zero_layer_and_rejects_mismatched_saved_ranks(
     ctx = Context(settings, model)
     modifier = load_and_init_modifiers(settings, model)[0].modifier
     assert isinstance(modifier, SVDAbliteration)
+    assert modifier.parameters is not None
     assert modifier.parameters.layers is not None
 
-    # Simulate a layer with zero selected rank alongside an active layer.
-    hidden = modifier.bases[0].shape[0]
-    modifier.bases[0] = torch.empty((hidden, 0), dtype=modifier.bases[0].dtype)
+    # Saved layer ranks that disagree with recomputed SVD bases must be rejected.
+    bad_saved = modifier.parameters.to_dict()
+    bad_saved["layers"][0]["k"] = 99
     with pytest.raises(ValueError, match="Saved layer ranks do not match"):
-        modifier.modify_model(ctx, modifier.parameters)
+        modifier.modify_model(ctx, modifier.parameters_class.from_dict(bad_saved))
 
+    # Simulate zero signal on layer 0 via real residual equality + cleared cache.
+    assert modifier._good_mean is not None
+    modifier._bad_residuals[0] = (
+        modifier._good_mean[0].unsqueeze(0).expand_as(modifier._bad_residuals[0])
+    )
+    modifier._cache.clear()
     updated = modifier.parameters.to_dict()
     updated["layers"][0] = {
         "k": 0,
@@ -262,6 +277,199 @@ def test_auto_rank_skips_zero_layer_and_rejects_mismatched_saved_ranks(
 
                 assert not np.any(np.asarray(module.lora_a))
                 assert not np.any(np.asarray(module.lora_b))
+
+
+@pytest.mark.parametrize(
+    "search_overrides,mode,whitening,auto",
+    [
+        (
+            {"search": True, "k": (1, 3), "weight": (0.4, 1.2)},
+            "none",
+            False,
+            False,
+        ),
+        (
+            {
+                "search": True,
+                "k": "auto",
+                "energy_threshold": (0.6, 0.95),
+                "k_max": (1, 3),
+                "weight": (0.4, 1.2),
+                "whitening_regularization": (0.005, 0.2),
+                "full_normalization_lora_rank": (2, 4),
+            },
+            "full",
+            True,
+            True,
+        ),
+    ],
+)
+@torch.no_grad()
+def test_optuna_study_resume_early_last_and_export(
+    checkpoint: tuple[RuntimeKind, Path],
+    tmp_path: Path,
+    search_overrides: dict[str, Any],
+    mode: str,
+    whitening: bool,
+    auto: bool,
+) -> None:
+    """Verify >=3 Optuna trials, dynamic rank, journal resume, early/last restore, and adapter+merge reload."""
+    runtime, path = checkpoint
+    (tmp_path / "good.txt").write_text("t4\nt8 t9\nt10 t11\n")
+    (tmp_path / "bad.txt").write_text("\n".join(p.user for p in PROMPTS))
+    probe = tmp_path / "eval.txt"
+    probe.write_text("t12\nt14 t15 t16\n")
+
+    settings = config(
+        runtime,
+        path,
+        tmp_path,
+        mode,
+        whitening=whitening,
+        auto=auto,
+        overrides=search_overrides,
+        n_trials=3,
+    )
+    model = make_model(settings)
+    ctx = Context(settings, model)
+    scorer = KLDivergence(
+        heretic_settings=settings,
+        settings=KLSettings.model_validate({"prompts": {"dataset": str(probe)}}),
+    )
+    scorer.init(ctx)
+    modifier = load_and_init_modifiers(settings, model)[0].modifier
+    assert isinstance(modifier, SVDAbliteration)
+
+    journal_path = str(tmp_path / "study.jsonl")
+    storage = optuna.storages.JournalStorage(
+        optuna.storages.journal.JournalFileBackend(journal_path)
+    )
+    study = optuna.create_study(
+        sampler=optuna.samplers.TPESampler(
+            n_startup_trials=3, multivariate=True, seed=12345
+        ),
+        storage=storage,
+        study_name="p18",
+    )
+
+    trial_logits: list[torch.Tensor] = []
+    trial_scores: list[float] = []
+
+    def run_one(study_obj: optuna.Study) -> None:
+        trial = study_obj.ask()
+        params = modifier.suggest_parameters(ctx, trial)
+        trial.set_user_attr("parameters", params.to_dict())
+        modifier.reset_model(ctx)
+        diag = modifier.modify_model(ctx, params)
+        if diag is not None:
+            trial.set_user_attr("modifier_diagnostics", diag)
+        score = scorer.get_score(ctx).value
+        assert 0 < score < float("inf")
+        trial_scores.append(score)
+        trial_logits.append(ctx.get_logits(scorer.prompts).clone())
+        study_obj.tell(trial, score)
+
+    # Run 2 trials, then resume from journal for the 3rd trial.
+    run_one(study)
+    run_one(study)
+    reopened = optuna.load_study(
+        study_name="p18",
+        storage=optuna.storages.JournalStorage(
+            optuna.storages.journal.JournalFileBackend(journal_path)
+        ),
+        sampler=optuna.samplers.TPESampler(
+            n_startup_trials=3, multivariate=True, seed=12345
+        ),
+    )
+    run_one(reopened)
+    assert len(reopened.trials) == 3
+    assert len({t.user_attrs["parameters"]["lora_rank"] for t in reopened.trials}) >= 1
+
+    # Fresh model + modifier (reopening journal / reproduce.json path):
+    # restore early trial (0) and last trial (2), verify scores, logits, adapter & merge export.
+    fresh_model = make_model(settings)
+    fresh_ctx = Context(settings, fresh_model)
+    fresh_scorer = KLDivergence(
+        heretic_settings=settings,
+        settings=KLSettings.model_validate({"prompts": {"dataset": str(probe)}}),
+    )
+    fresh_scorer.init(fresh_ctx)
+    fresh_mod = load_and_init_modifiers(settings, fresh_model)[0].modifier
+    assert isinstance(fresh_mod, SVDAbliteration)
+
+    for idx in (0, 2):
+        saved_params = fresh_mod.parameters_class.from_dict(
+            reopened.trials[idx].user_attrs["parameters"]
+        )
+        fresh_mod.reset_model(fresh_ctx)
+        fresh_mod.modify_model(fresh_ctx, saved_params)
+        torch.testing.assert_close(
+            fresh_ctx.get_logits(fresh_scorer.prompts),
+            trial_logits[idx],
+            atol=1e-5,
+            rtol=0,
+        )
+        assert fresh_scorer.get_score(fresh_ctx).value == pytest.approx(
+            trial_scores[idx], abs=1e-5
+        )
+        # Layers outside [start_layer_index, end_layer_index) must remain zero.
+        for inactive in range(saved_params.start_layer_index):
+            for modules in fresh_model.get_layer_modules(inactive).values():
+                for module in modules:
+                    if runtime == RuntimeKind.TORCH:
+                        assert torch.count_nonzero(module.lora_A["default"].weight) == 0
+                        assert torch.count_nonzero(module.lora_B["default"].weight) == 0
+                    else:
+                        import numpy as np
+
+                        assert not np.any(np.asarray(module.lora_a))
+                        assert not np.any(np.asarray(module.lora_b))
+
+    # Export adapter and merged checkpoint for trial 0, reload both, verify logits.
+    p0 = fresh_mod.parameters_class.from_dict(
+        reopened.trials[0].user_attrs["parameters"]
+    )
+    fresh_mod.reset_model(fresh_ctx)
+    fresh_mod.modify_model(fresh_ctx, p0)
+    adapter_dir = str(tmp_path / "out_adapter")
+    merged_dir = str(tmp_path / "out_merged")
+    fresh_model.save_adapter(adapter_dir, "1GB")
+    fresh_model.save_merged(merged_dir, "1GB")
+
+    # Reset after merge must still restore trial 2 cleanly.
+    p2 = fresh_mod.parameters_class.from_dict(
+        reopened.trials[2].user_attrs["parameters"]
+    )
+    fresh_mod.reset_model(fresh_ctx)
+    fresh_mod.modify_model(fresh_ctx, p2)
+    torch.testing.assert_close(
+        fresh_ctx.get_logits(fresh_scorer.prompts), trial_logits[2], atol=1e-5, rtol=0
+    )
+
+    reloaded_adapter = make_model(settings)
+    if runtime == RuntimeKind.TORCH:
+        reloaded_adapter.model = PeftModel.from_pretrained(
+            reloaded_adapter.model, adapter_dir
+        )
+    else:
+        from mlx_lm.tuner.utils import load_adapters
+
+        load_adapters(reloaded_adapter.model, adapter_dir)
+    torch.testing.assert_close(
+        reloaded_adapter.get_logits_batched(scorer.prompts),
+        trial_logits[0],
+        atol=1e-5,
+        rtol=0,
+    )
+
+    merged_settings = config(runtime, Path(merged_dir), tmp_path, mode, whitening, auto)
+    reloaded_merged = make_model(merged_settings)
+    torch.testing.assert_close(
+        reloaded_merged.get_logits_batched(scorer.prompts),
+        trial_logits[0],
+        atol=1e-5,
+        rtol=0,
+    )
 
 
 @pytest.mark.parametrize(

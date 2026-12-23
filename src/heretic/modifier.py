@@ -107,14 +107,11 @@ class ModifierEntry:
     config: ModifierConfig
 
 
-def load_and_init_modifiers(
+def _instantiate_modifiers(
     settings: HereticSettings,
-    model: Any,
+    *,
+    announce: bool,
 ) -> list[ModifierEntry]:
-    """
-    Load and instantiate all configured modifier plugins,
-    then runs their initialization hooks.
-    """
     modifier_configs = settings.modifiers
     if not modifier_configs:
         raise ValueError("No modifiers configured. Set 'modifiers' in config.toml")
@@ -122,21 +119,18 @@ def load_and_init_modifiers(
         raise ValueError("Using multiple modifiers is not yet supported")
 
     modifier_keys: set[str] = set()
-
     modifier_entries: list[ModifierEntry] = []
 
-    # Resolve plugin classes from names and validate.
     for config in modifier_configs:
         modifier_cls = load_plugin(name=config.plugin, base_class=Modifier)
         modifier_cls.validate_contract()
 
-        print(
-            f"* Loaded: [bold]{modifier_cls.__name__}{' - ' + config.instance_name if config.instance_name else ''}[/bold]"
-        )
+        if announce:
+            print(
+                f"* Loaded: [bold]{modifier_cls.__name__}{' - ' + config.instance_name if config.instance_name else ''}[/bold]"
+            )
 
-        # Instantiate modifiers.
         instance_name = config.instance_name or None
-
         raw_settings = modifier_cls.get_settings_raw(
             settings.model_extra,
             "modifier",
@@ -145,14 +139,11 @@ def load_and_init_modifiers(
         modifier_settings: BaseModel | None = modifier_cls.validate_settings(
             raw_settings
         )
-
         modifier = modifier_cls(
             heretic_settings=settings,
             settings=modifier_settings,
         )
 
-        # External labeling key: ensures multiple instances can coexist.
-        # Uses underscore to match the TOML namespace format (`modifier.<Class>_<instance>`).
         modifier_key = (
             modifier_cls.__name__
             if not instance_name
@@ -177,6 +168,24 @@ def load_and_init_modifiers(
                 name=modifier_instance_name,
             )
         )
+
+    return modifier_entries
+
+
+def validate_modifiers(settings: HereticSettings) -> None:
+    """Validate modifier plugin specs and settings before loading model weights."""
+    _instantiate_modifiers(settings, announce=False)
+
+
+def load_and_init_modifiers(
+    settings: HereticSettings,
+    model: Any,
+) -> list[ModifierEntry]:
+    """
+    Load and instantiate all configured modifier plugins,
+    then runs their initialization hooks.
+    """
+    modifier_entries = _instantiate_modifiers(settings, announce=True)
 
     # Run modifier init hooks.
     ctx = Context(settings=settings, model=model)

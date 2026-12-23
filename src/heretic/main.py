@@ -94,7 +94,7 @@ from .config import (
 )
 from .evaluator import Evaluator
 from .model import Model, get_model_class
-from .modifier import load_and_init_modifiers
+from .modifier import load_and_init_modifiers, validate_modifiers
 from .plugin import Context, is_builtin_plugin
 from .reproduce import (
     check_environment,
@@ -427,6 +427,9 @@ def run():
             os.unlink(study_checkpoint_file)
             backend = JournalFileBackend(study_checkpoint_file, lock_obj=lock_obj)
             storage = JournalStorage(backend)
+
+    if settings.evaluate_model is None:
+        validate_modifiers(settings)
 
     model: Any
     if settings.runtime == RuntimeKind.MLX:
