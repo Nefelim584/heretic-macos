@@ -225,7 +225,7 @@ Heretic combines a pluggable modifier (interface in
 powered by [Optuna](https://optuna.org/). The optimizer finds a set of parameters that,
 when passed to the modifier, minimize or maximize a set of configurable scores on the resulting model ([see above](#controlling-what-heretic-does-using-scorer-plugins)).
 
-Heretic ships with two modifiers:
+Heretic ships with three modifiers:
 
 * **Arbitrary-Rank Ablation (ARA)**[^4]: This is the default modifier, and was
   specifically developed for use in Heretic. You can find an overview of how ARA
@@ -237,6 +237,13 @@ Heretic ships with two modifiers:
   the layers, and supports both projected abliteration[^6] and norm preservation (MPOA)[^7].
   The complete code is in [`abliteration.py`](/src/heretic/modifiers/abliteration.py).
 
+* **Multi-directional SVD abliteration**: An experimental, fixed-parameter
+  modifier for dense text models on Torch and MLX. At each decoder layer,
+  it subtracts the mean good-prompt residual from each bad-prompt residual
+  and takes the top `k` right singular vectors. The two sets need not be paired
+  or equal in size. Unlike classic abliteration, even `k = 1` need not yield
+  the difference-of-means direction. See [`svd_abliteration.py`](/src/heretic/modifiers/svd_abliteration.py).
+
 [^4]: *Weidmann 2026.* A preprint explaining the technique will be available soon.
 [^5]: *[Arditi et al. 2024](https://arxiv.org/abs/2406.11717)*
 [^6]: *[Lai 2025 (1)](https://huggingface.co/blog/grimjim/projected-abliteration)*
@@ -245,6 +252,36 @@ Heretic ships with two modifiers:
 You can use the `modifiers` setting to switch between modifier implementations.
 Despite the name of the setting using a plural form, Heretic currently allows
 only a single modifier for a given processing run. This may change in the future.
+
+### Fixed-rank SVD abliteration
+
+Replace the top-level `modifiers` and `n_trials` settings in your config and
+add the following modifier table. The same strength applies to all modifiable
+projections in all layers. There is no parameter search; extra trials repeat
+the same correction.
+
+```toml
+modifiers = [{ plugin = "heretic.modifiers.svd_abliteration.SVDAbliteration" }]
+n_trials = 1
+
+[modifier.SVDAbliteration]
+k = 2
+weight = 1.0
+row_normalization = "none"
+```
+
+`none` and `pre` use LoRA rank `k`; `pre` projects row-normalized weights
+and scales the correction back to the original row magnitudes. `full` also
+renormalizes the adjusted rows, then compresses the weight change to
+`full_normalization_lora_rank` (default `3`). This second SVD is approximate
+and independent of the activation subspace dimension `k`.
+
+The defaults use the same training splits as `Abliteration`. To override
+them, set `[modifier.SVDAbliteration.good_prompts]` and
+`[modifier.SVDAbliteration.bad_prompts]` separately from evaluation data.
+Both sets must be nonempty. If any layer has numerical rank below `k`, the
+run stops rather than adding arbitrary directions. Reduce `k` or use more
+varied prompts.
 
 
 ## Reproducibility and the Heretic Grimoire

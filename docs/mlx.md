@@ -114,6 +114,7 @@ incompatible plugin aborts immediately and names the plugin.
 | `ResponseLength` | Supported | Text-only scorer |
 | `BERTClassifier` | Supported | Runs its Torch classifier over generated text alongside MLX |
 | `Abliteration` | Supported | Rank-1 (`none`/`pre`) and CPU randomized `svd_lowrank` (`full`) |
+| [`SVDAbliteration`](../README.md#fixed-rank-svd-abliteration) | Dense text | Fixed `k`, per-layer CPU SVD of prompt residuals; use `n_trials = 1` |
 | `ARA` | Supported | Reuses CPU `torch.optim.LBFGS` (`strong_wolfe`) per projection |
 | `BenchmarkScore` | Rejected | Requires Transformers `HFLM`; use `runtime = "torch"` |
 | Interactive `benchmark` menu (`lm-eval`) | Unavailable | Torch-only (`HFLM`) |
@@ -121,7 +122,7 @@ incompatible plugin aborts immediately and names the plugin.
 
 ## Reset between trials
 
-Abliteration and ARA reuse the loaded MLX model and tokenizer between
+All built-in modifiers reuse the loaded MLX model and tokenizer between
 trials and when restoring a selected trial. Reset clears both LoRA factors
 on every adapted projection, including routed and shared experts. Layers
 skipped by the next trial therefore contribute no previous correction,

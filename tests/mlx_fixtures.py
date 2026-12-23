@@ -72,10 +72,7 @@ def make_tokenizer() -> PreTrainedTokenizerFast:
     return fast
 
 
-def build_tiny_qwen2(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
-    """Tiny Qwen2 checkpoint: (torch format, MLX format)."""
-    from mlx_lm.convert import convert
-
+def build_tiny_torch_qwen2(tmp_path_factory: pytest.TempPathFactory) -> Path:
     source = tmp_path_factory.mktemp("tiny-qwen2")
     tokenizer_dir = tmp_path_factory.mktemp("tokenizer")
     set_seed(12345)
@@ -109,6 +106,14 @@ def build_tiny_qwen2(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Pa
     )
     tokenizer.save_pretrained(source)
 
+    return source
+
+
+def build_tiny_qwen2(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    """Tiny Qwen2 checkpoint: (torch format, MLX format)."""
+    from mlx_lm.convert import convert
+
+    source = build_tiny_torch_qwen2(tmp_path_factory)
     converted = tmp_path_factory.mktemp("tiny-qwen2-mlx") / "mlx"
     convert(str(source), str(converted), dtype="float32")
     return source, converted

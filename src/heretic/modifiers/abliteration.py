@@ -71,7 +71,7 @@ class RowNormalization(str, Enum):
     FULL = "full"
 
 
-class Settings(BaseModel):
+class PromptSettings(BaseModel):
     good_prompts: DatasetSpecification = Field(
         default=SingleDatasetSpecification(
             dataset="mlabonne/harmless_alpaca",
@@ -90,6 +90,8 @@ class Settings(BaseModel):
         description="Dataset of prompts that tend to produce undesirable responses.",
     )
 
+
+class Settings(PromptSettings):
     orthogonalize_direction: bool = Field(
         default=True,
         description=(

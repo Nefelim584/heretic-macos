@@ -40,12 +40,18 @@ def compute_abliteration_factors(
     """Return ``(lora_A, lora_B)`` for one projection.
 
     ``base_weight`` must be a 2-D float32 tensor of shape
-    ``(out_features, in_features)``; ``direction`` is ``(out_features,)``.
+    ``(out_features, in_features)``; ``direction`` is a unit vector
+    ``(out_features,)`` or an orthonormal basis ``(out_features, k)``.
     ``row_normalization`` is one of ``"none"``, ``"pre"``, or ``"full"``.
     """
     W = base_weight
 
     if row_normalization == "full":
+        if rank > min(W.shape):
+            raise ValueError(
+                f"LoRA rank {rank} exceeds the smaller projection dimension "
+                f"for weight shape {tuple(W.shape)}"
+            )
         # Keep a reference to the original weight matrix so we can subtract it later.
         W_org = W
 
@@ -55,24 +61,25 @@ def compute_abliteration_factors(
         # Normalize the weight matrix along the rows.
         W = F.normalize(W, p=2, dim=1)
 
-    # Calculate lora_A = v^T W
-    # v is (d_out,), W is (d_out, d_in)
-    # v @ W -> (d_in,)
-    lora_A = (direction @ W).view(1, -1)
-
-    # Calculate lora_B = -weight * v
-    # v is (d_out,)
-    lora_B = (-weight * direction).view(-1, 1)
+    if direction.ndim == 1:
+        # Keep the original vector product for single-direction abliteration.
+        lora_A = (direction @ W).view(1, -1)
+        lora_B = (-weight * direction).view(-1, 1)
+    else:
+        # Factor -weight * Q (Q.T W) without materializing the projector.
+        lora_A = direction.T @ W
+        lora_B = -weight * direction
 
     if row_normalization == "pre":
         # Make the LoRA adapter apply to the original weight matrix.
         lora_B = W_row_norms * lora_B
     elif row_normalization == "full":
         # Approximates https://huggingface.co/blog/grimjim/norm-preserving-biprojected-abliteration
-        # W is a fresh normalized copy here, so update it in place. The rank-one
-        # outer product is computed elementwise (bit-identical to lora_B @ lora_A)
-        # without materializing it.
-        W.addr_(lora_B[:, 0], lora_A[0])
+        # W is a fresh normalized copy. Accumulate the update without a dense delta.
+        if lora_A.shape[0] == 1:
+            W.addr_(lora_B[:, 0], lora_A[0])
+        else:
+            W.addmm_(lora_B, lora_A)
         # Normalize the adjusted weight matrix along the rows.
         F.normalize(W, p=2, dim=1, out=W)
         # Restore the original row norms of the weight matrix.

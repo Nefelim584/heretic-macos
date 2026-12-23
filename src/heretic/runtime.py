@@ -130,7 +130,7 @@ class ModelRuntime(Protocol):
 
 @runtime_checkable
 class ModifierRuntime(Protocol):
-    """Narrow operations used by the built-in modifiers (Abliteration, ARA)."""
+    """Narrow operations used by the built-in modifiers."""
 
     def apply_lora(self, lora_rank: int) -> None:
         """Wrap the modifiable projections with zero-initialized LoRA adapters."""
@@ -173,8 +173,9 @@ class ModifierRuntime(Protocol):
     ) -> None:
         """Write the abliteration update for one projection into its adapter.
 
-        ``direction`` is the residual direction at the layer, ``weight`` the
-        ablation strength, ``row_normalization`` one of ``"none"``/``"pre"``/``"full"``.
+        ``direction`` is a residual vector or a column basis of shape
+        ``[hidden, k]``, ``weight`` the ablation strength, ``row_normalization``
+        one of ``"none"``/``"pre"``/``"full"``.
         """
         ...
 

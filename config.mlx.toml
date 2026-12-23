@@ -32,4 +32,5 @@ offload_outputs_to_cpu = true
 
 # Supported built-in scorers: KLDivergence, KeywordRate, ResponseLength,
 # BERTClassifier. BenchmarkScore (lm-eval) requires runtime = "torch".
-# Supported built-in modifiers: ARA, Abliteration.
+# Supported built-in modifiers: ARA, Abliteration, SVDAbliteration (dense text).
+# For fixed-rank SVD, see the one-trial configuration in README.md.
