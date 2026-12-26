@@ -390,6 +390,12 @@ and `whitening_regularization`, so cache state never leaks across studies.
 Each trial records its resolved parameters, `lora_rank`, layer range, and
 per-layer `k` decisions in the Optuna journal and `reproduce.json`.
 
+See [the MLX modifier quality comparison](/docs/svd-benchmark.md) for a
+controlled benchmark of `Abliteration`, `ARA`, and ordinary/whitened
+`SVDAbliteration` (`Qwen3.5-4B` and `Llama-3.2-1B-Instruct`, 4-bit MLX). Under
+that 8-trial benchmark, `SVDAbliteration` does not improve the refusal-vs-KL
+frontier over `ARA` or `Abliteration`, so `ARA` remains the default modifier.
+
 
 ## Reproducibility and the Heretic Grimoire
 

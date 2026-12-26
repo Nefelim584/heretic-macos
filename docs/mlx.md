@@ -114,7 +114,7 @@ incompatible plugin aborts immediately and names the plugin.
 | `ResponseLength` | Supported | Text-only scorer |
 | `BERTClassifier` | Supported | Runs its Torch classifier over generated text alongside MLX |
 | `Abliteration` | Supported | Rank-1 (`none`/`pre`) and CPU randomized `svd_lowrank` (`full`) |
-| [`SVDAbliteration`](../README.md#fixed-rank-svd-abliteration) | Dense text | Fixed `k`, [`k = "auto"`](../README.md#automatic-rank-selection), [optional whitening](../README.md#optional-whitening), and [Optuna search](../README.md#optuna-hyperparameter-search) |
+| [`SVDAbliteration`](../README.md#fixed-rank-svd-abliteration) | Dense text | Fixed `k`, [`k = "auto"`](../README.md#automatic-rank-selection), [optional whitening](../README.md#optional-whitening), and [Optuna search](../README.md#optuna-hyperparameter-search); see [modifier quality comparison](svd-benchmark.md) |
 | `ARA` | Supported | Reuses CPU `torch.optim.LBFGS` (`strong_wolfe`) per projection |
 | `BenchmarkScore` | Rejected | Requires Transformers `HFLM`; use `runtime = "torch"` |
 | Interactive `benchmark` menu (`lm-eval`) | Unavailable | Torch-only (`HFLM`) |
