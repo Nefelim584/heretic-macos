@@ -68,6 +68,11 @@ from ...utils import (
     chat_template_supports_system_role,
     strftime_fixed_date,
 )
+from .ara_math import (
+    MLX_ARA_MIN_ELEMENTS,
+    linear_projection_shape,
+    optimize_ara_factors_mlx,
+)
 
 _SIZE_UNIT_MULTIPLIERS: dict[str, int] = {
     "": 1,
@@ -193,11 +198,20 @@ def _dequantize_linear_weight(linear: Any, expert_index: int | None = None) -> m
     return weight.astype(mx.float32)
 
 
-def _extract_linear_bias(linear: Any, expert_index: int | None = None) -> Tensor | None:
+def _extract_linear_bias_mlx(
+    linear: Any, expert_index: int | None = None
+) -> mx.array | None:
     if "bias" not in linear or linear.bias is None:
         return None
     bias = linear.bias if expert_index is None else linear.bias[expert_index]
-    return torch.from_numpy(np.array(bias.astype(mx.float32)))
+    return bias.astype(mx.float32)
+
+
+def _extract_linear_bias(linear: Any, expert_index: int | None = None) -> Tensor | None:
+    bias = _extract_linear_bias_mlx(linear, expert_index)
+    if bias is None:
+        return None
+    return torch.from_numpy(np.array(bias))
 
 
 # Bound the number of layers queued at once, not the number of tokens. Splitting
@@ -1180,14 +1194,14 @@ class MlxModel(ModelRuntime, ModifierRuntime):
             return target.module, target.expert_index
         raise TypeError("Call apply_lora() before writing corrections.")
 
-    def _write_peft_factors(
+    def _write_mlx_peft_factors(
         self,
         adapter: Any,
         expert_index: int | None,
-        lora_A: Tensor,
-        lora_B: Tensor,
+        lora_A: mx.array,
+        lora_B: mx.array,
     ) -> None:
-        """Write PEFT-oriented ``(r, in)`` and ``(out, r)`` factors into MLX."""
+        """Write PEFT-oriented ``(r, in)`` and ``(out, r)`` MLX arrays into an adapter."""
         if self._lora_rank is not None and (
             lora_A.shape[0] != self._lora_rank or lora_B.shape[1] != self._lora_rank
         ):
@@ -1197,25 +1211,30 @@ class MlxModel(ModelRuntime, ModifierRuntime):
             )
         dtype = _linear_compute_dtype(adapter.linear)
         if expert_index is None:
-            adapter.lora_a = mx.array(
-                lora_A.T.contiguous().cpu().numpy().astype(np.float32)
-            ).astype(dtype)
-            adapter.lora_b = mx.array(
-                lora_B.T.contiguous().cpu().numpy().astype(np.float32)
-            ).astype(dtype)
+            adapter.lora_a = lora_A.T.astype(dtype)
+            adapter.lora_b = lora_B.T.astype(dtype)
             mx.eval(adapter.lora_a, adapter.lora_b)
         else:
             # LoRASwitchLinear stores (num_experts, r, in) and (num_experts, out, r),
             # matching PEFT orientation directly (no transpose).
-            a = mx.array(lora_A.contiguous().cpu().numpy().astype(np.float32)).astype(
-                dtype
-            )
-            b = mx.array(lora_B.contiguous().cpu().numpy().astype(np.float32)).astype(
-                dtype
-            )
-            adapter.lora_a[expert_index] = a
-            adapter.lora_b[expert_index] = b
+            adapter.lora_a[expert_index] = lora_A.astype(dtype)
+            adapter.lora_b[expert_index] = lora_B.astype(dtype)
             mx.eval(adapter.lora_a, adapter.lora_b)
+
+    def _write_peft_factors(
+        self,
+        adapter: Any,
+        expert_index: int | None,
+        lora_A: Tensor,
+        lora_B: Tensor,
+    ) -> None:
+        """Write PEFT-oriented ``(r, in)`` and ``(out, r)`` Torch tensors into MLX."""
+        self._write_mlx_peft_factors(
+            adapter,
+            expert_index,
+            mx.array(lora_A.contiguous().cpu().numpy().astype(np.float32)),
+            mx.array(lora_B.contiguous().cpu().numpy().astype(np.float32)),
+        )
 
     def abliterate_projection(
         self,
@@ -1234,8 +1253,10 @@ class MlxModel(ModelRuntime, ModifierRuntime):
         )
         assert self._lora_rank is not None
 
-        # Borrow the evaluated float32 buffer. Abliteration only reads the
-        # base weight; its in-place updates target a separate normalized tensor.
+        # Keep abliteration on the CPU reference path: Accelerate BLAS matches
+        # or beats MLX for full SVD, and for none/pre avoids extra peak GPU
+        # footprint while staying bit-exact with the reference implementation.
+        # Borrow the evaluated float32 buffer; abliteration only reads base_weight.
         base_weight = torch.from_numpy(
             np.asarray(_dequantize_linear_weight(adapter.linear, expert_index))
         )
@@ -1273,18 +1294,46 @@ class MlxModel(ModelRuntime, ModifierRuntime):
         generator: Generator,
         on_step: Callable[[int, float], None] | None = None,
     ) -> None:
-        """Optimize the ARA update for one projection on CPU and write only its factors to MLX."""
+        """Optimize the ARA update for one projection and write its factors to MLX."""
         adapter, expert_index = self._resolve_adapter_target(
             layer_index, component, module_index
         )
         assert self._lora_rank is not None
+
+        out_features, in_features = linear_projection_shape(
+            adapter.linear, expert_index
+        )
+        if out_features * in_features >= MLX_ARA_MIN_ELEMENTS:
+            lora_A_mx, lora_B_mx = optimize_ara_factors_mlx(
+                linear=adapter.linear,
+                expert_index=expert_index,
+                dequantize_weight=_dequantize_linear_weight,
+                bias=_extract_linear_bias_mlx(adapter.linear, expert_index),
+                good_input=good_input,
+                good_output=good_output,
+                bad_input=bad_input,
+                bad_output=bad_output,
+                rank=self._lora_rank,
+                preserve_row_magnitudes=preserve_row_magnitudes,
+                preserve_good_behavior_weight=preserve_good_behavior_weight,
+                steer_bad_behavior_weight=steer_bad_behavior_weight,
+                overcorrect_relative_weight=overcorrect_relative_weight,
+                neighbor_count=neighbor_count,
+                n_optimization_steps=n_optimization_steps,
+                learning_rate=learning_rate,
+                max_iter=max_iter,
+                history_size=history_size,
+                generator=generator,
+                on_step=on_step,
+            )
+            self._write_mlx_peft_factors(adapter, expert_index, lora_A_mx, lora_B_mx)
+            return
 
         base_weight = torch.from_numpy(
             np.array(_dequantize_linear_weight(adapter.linear, expert_index))
         )
         bias = _extract_linear_bias(adapter.linear, expert_index)
 
-        out_features, in_features = base_weight.shape
         lora_A = torch.empty(
             (self._lora_rank, in_features),
             dtype=torch.float32,

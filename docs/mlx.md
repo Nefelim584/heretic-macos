@@ -93,11 +93,13 @@ heretic --runtime mlx --model-commit <commit-sha> mlx-community/Qwen3-4B-4bit
   `mlx_lm.load(model, revision=model_commit)`.
 - **Text inputs only:** MLX-LM can load the text decoder of Qwen3.5-4B.
   This does not enable image or video inputs or preserve a vision tower.
-- **Verified architectures:** dense decoder models (Qwen2, Llama including
-  non-zero attention/MLP bias), Qwen3.5 hybrid text layers (linear and full
-  attention), and `SwitchGLU` MoE (`Qwen2Moe`, including routed experts +
-  shared expert and sparse per-batch routing). Other MoE
-  families should be verified separately before relying on them.
+- **Verified architectures:** dense decoder models (`Qwen2`, `Llama-3.2`
+  including non-zero attention/MLP bias, `Seed-OSS`), `Qwen3.5` hybrid text
+  layers (linear and full attention), and `SwitchGLU` MoE (`Qwen2Moe`,
+  including routed experts + shared expert and sparse per-batch routing —
+  verified functionally on synthetic bf16 and 4-bit checkpoints; real-model
+  performance benchmarks cover dense architectures only). Other MoE families
+  should be verified separately before relying on them.
 - **Quantization setting:** keep `quantization = "none"` in Heretic config;
   quantization comes from the MLX checkpoint itself. `quantization = "bnb_4bit"`
   is Torch-only and rejected during preflight.
@@ -114,8 +116,8 @@ incompatible plugin aborts immediately and names the plugin.
 | `ResponseLength` | Supported | Text-only scorer |
 | `BERTClassifier` | Supported | Runs its Torch classifier over generated text alongside MLX |
 | `Abliteration` | Supported | Rank-1 (`none`/`pre`) and CPU randomized `svd_lowrank` (`full`) |
-| [`SVDAbliteration`](../README.md#fixed-rank-svd-abliteration) | Dense text | Fixed `k`, [`k = "auto"`](../README.md#automatic-rank-selection), [optional whitening](../README.md#optional-whitening), and [Optuna search](../README.md#optuna-hyperparameter-search); see [modifier quality comparison](svd-benchmark.md) |
-| `ARA` | Supported | Reuses CPU `torch.optim.LBFGS` (`strong_wolfe`) per projection |
+| [`SVDAbliteration`](../README.md#fixed-rank-svd-abliteration) | Supported | Fixed `k`, [`k = "auto"`](../README.md#automatic-rank-selection), [optional whitening](../README.md#optional-whitening), and [Optuna search](../README.md#optuna-hyperparameter-search); CPU reference path; real-model [quality comparison](svd-benchmark.md) covers dense text (synthetic 4-bit `Qwen2Moe` unit-verified) |
+| `ARA` | Supported | MLX-native GPU `L-BFGS` (`strong_wolfe`) directly on packed 4-bit projections (`>= 524,288` elements, dense and `QuantizedSwitchLinear`); CPU reference for smaller matrices |
 | `BenchmarkScore` | Rejected | Requires Transformers `HFLM`; use `runtime = "torch"` |
 | Interactive `benchmark` menu (`lm-eval`) | Unavailable | Torch-only (`HFLM`) |
 | Third-party plugins | Opt-in only | Rejected unless `supported_runtimes` includes `"mlx"` |
@@ -209,6 +211,143 @@ artifacts matching `SHA256SUMS.mlx`. See [`tests/README.md`](../tests/README.md)
 (section 4) for details.
 
 ## 4-bit performance on Apple Silicon
+
+### MLX-native ARA solver and Phase 20 profile
+
+#### Stage breakdown before optimization
+
+Profiling `Qwen3.5-4B` 4-bit MLX (`train[:100]` good/bad, `test[:40]` val,
+`batch_size = 8`, `max_response_length = 64`, M1 Pro 16 GiB, `AC Power`,
+`lowpowermode = 0`) separates where time goes across the three built-in
+modifiers:
+
+| Workload / stage (Qwen3.5-4B 4-bit MLX) | Measured time | Share / notes |
+|---|---:|---|
+| `SVDAbliteration`: residual capture (100+100 prompts, 32 layers) | 30.525 s | Metal forward pass (4-layer bounded prefill), once per study |
+| `SVDAbliteration`: activation SVD, plain (32 layers, `100×2560`) | 0.642 s | 2.1% of capture; cached across trials |
+| `SVDAbliteration`: whitened activation SVD (`α = 0.01`, 32 layers) | 1.292 s | 4.2% of capture; cached per `(layer, α)` |
+| `SVDAbliteration`: 7 layers `15..21` (`none`, 14 projections) | 0.138 s | dequant+MLX→CPU 44.7 ms, CPU math 80.7 ms, write 12.9 ms |
+| `SVDAbliteration`: 7 layers `15..21` (`pre`, 14 projections) | 0.246 s | dequant+MLX→CPU 44.5 ms, CPU math 193.2 ms, write 8.0 ms |
+| `SVDAbliteration`: 7 layers `15..21` (`full`, `r = 4`, 14 projections) | 1.214 s | dequant+MLX→CPU 41.2 ms, CPU randomized SVD 1163.4 ms, write 9.0 ms |
+| Evaluation per trial (`eval_kl` + `eval_gen`, 40+40 prompts) | ~29–31 s | KL prefill ~6.6 s, generation ~23.2 s |
+| Adapter export | 0.008–0.035 s | Negligible |
+| **`ARA` (CPU baseline): modify 7 layers `15..21` (`r = 50`, `prm = true`)** | **50.404 s** | **62% of a single trial; ~70% of an 8-trial search** |
+
+- **Why `Abliteration` / `SVDAbliteration` stayed on CPU:** moving `none`/`pre`
+  projection math to MLX GPU was tested in paired ABBAAB benchmarks (3 repeats
+  + warmup, `AC Power`, `lowpowermode = 0`) and **reverted** — it gave no
+  end-to-end speedup (`Llama-3.2-1B` `23.839 → 24.186 s`, `0.986×`; `Qwen3.5-4B`
+  `87.993 → 87.748 s`, `1.003×`), **increased** peak process footprint
+  (`+0.066 GiB` on 1B, `+0.162 GiB` on 4B), and broke bit-exactness with the
+  CPU reference (`trial_kl` drifted by `1.8e-4` / `5.2e-4` and output token
+  hashes diverged). For `full`, Accelerate BLAS randomized SVD on CPU already
+  takes 1.2 s for 7 layers (~4% of trial time).
+- **Why `ARA` moved to MLX GPU:** CPU `torch.optim.LBFGS` dequantized each
+  4-bit weight into a float32 tensor (up to 94.4 MB per `down_proj`) and ran
+  repeated dense matmuls on CPU. `src/heretic/runtimes/mlx/ara_math.py` keeps
+  4-bit weights packed via `mx.quantized_matmul`, computes base row norms in
+  bounded 512-row dequantization chunks, evaluates `‖W + B A‖_row²` via the
+  rank-`r` identity `‖W_i‖² + 2⟨W_i, Δ_i⟩ + ‖Δ_i‖²` without materializing a
+  dense `out × in` matrix, and runs compiled float32 `L-BFGS` (`strong_wolfe`)
+  on Metal.
+
+#### Matrix-size crossover (CPU reference vs MLX-native ARA)
+
+Per-projection timing on Apple M1 Pro (`4-bit QuantizedLinear`, group 64,
+`N = 100` good/bad samples, `rank = 50`, `preserve_row_magnitudes = true`,
+3 steps × `max_iter = 10`):
+
+| Projection shape | Elements | CPU reference (ms) | MLX-native (ms) | Speedup |
+|---|---:|---:|---:|---:|
+| `128 × 256` (tiny test) | 32,768 | 56.3 | 75.8 | 0.74× |
+| `512 × 1024` (dispatch threshold) | 524,288 | 240.2 | 99.3 | 2.42× |
+| `2048 × 2048` (`Llama-3.2-1B` `o_proj`) | 4,194,304 | 650.1 | 168.8 | 3.85× |
+| `2048 × 8192` (`Llama-3.2-1B` `down_proj`) | 16,777,216 | 1956.1 | 288.7 | 6.78× |
+| `2560 × 4096` (`Qwen3.5-4B` `o_proj`) | 10,485,760 | 1323.6 | 242.0 | 5.47× |
+| `2560 × 9216` (`Qwen3.5-4B` `down_proj`) | 23,592,960 | 2317.2 | 328.0 | 7.07× |
+
+Projections below `MLX_ARA_MIN_ELEMENTS = 524_288` stay on the CPU reference
+path.
+
+#### Paired ABBAAB comparison (1-trial full cycle, fresh processes)
+
+Three timed repeats per variant after one warmup run, alternating
+`baseline / optimized / optimized / baseline / baseline / optimized`, each in a
+fresh process (`tests/benchmark_phase20.py`). Every run verified
+`AC Power` + `lowpowermode = 0` before and after, identical `input_ids_sha256`
+(400 sequences: 21,585 tokens on Llama-3.2-1B, 14,011 tokens on Qwen3.5-4B),
+identical sampled parameters, deterministic scores across all 3 repeats, and
+`0.0` maximum logit error after adapter reload.
+
+| Metric (median of 3 repeats) | Llama-3.2-1B CPU | Llama-3.2-1B MLX | Qwen3.5-4B CPU | Qwen3.5-4B MLX |
+|---|---:|---:|---:|---:|
+| Load (s) | 1.605 | 1.611 | 2.222 | 2.177 |
+| Baseline eval (s) | 6.142 | 6.108 | 25.499 | 25.584 |
+| Capture & init (s) | 8.375 | 8.265 | 32.088 | 31.065 |
+| **Modify — ARA (s)** | **14.136** | **4.815 (2.94×)** | **50.404** | **14.595 (3.45×)** |
+| Trial eval — KL (s) | 1.857 | 1.857 | 6.880 | 6.572 |
+| Trial eval — gen (s) | 6.671 | 6.634 | 24.528 | 23.215 |
+| Adapter export (s) | 0.016 | 0.017 | 0.035 | 0.027 |
+| **Total load → export (s)** | **38.801** | **29.440 (1.32×)** | **141.546** | **104.103 (1.36×)** |
+| **Peak physical footprint (GiB)** | **5.291** | **5.139 (−0.152)** | **8.641** | **8.267 (−0.374)** |
+| Peak active MLX (GiB) | 1.030 | 1.030 | 3.015 | 3.014 |
+| Trial refusal / KL | 0.000 / 0.1176 | 0.000 / 0.1501 | 0.325 / 0.0175 | 0.375 / 0.0260 |
+| Reload max logit error | 0.0 | 0.0 | 0.0 | 0.0 |
+
+Because L-BFGS cubic line search is sensitive to float32 vs quantized-matmul
+rounding (`max |diff| ≈ 5.9e-5` on a single matmul), individual trial endpoints
+converge to neighboring local minima in the same objective basin rather than
+identical output token hashes. Full multi-trial study quality was therefore
+re-checked on held-out prompts below.
+
+#### Full 8-trial ARA quality and speedup verification
+
+Same protocol as [Phase 19](svd-benchmark.md) (`tests/benchmark_svd.py`,
+`seed = 12345`, `n_trials = 8`, `n_startup_trials = 4`, `train[:100]` /
+`test[:40]` val / `test[40:104]` 64+64 held-out test, `AC Power`,
+`lowpowermode = 0`):
+
+| Model (4-bit MLX, 8-trial ARA) | Search (s) | Total incl. test (s) | Peak RSS (GiB) | Peak MLX (MiB) | Test refusal | Test KL | Empty / Rep (harmful, harmless) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `Llama-3.2-1B` CPU baseline | 229.6 | 285.3 | 2.13 | 1054 | 0.047 | 0.0646 | 0.00 / 0.016, 0.00 / 0.000 |
+| `Llama-3.2-1B` MLX-native | **128.5 (1.79×)** | **180.3 (1.58×)** | **1.55 (−27%)** | 1054 | **0.047** | **0.0308** | 0.00 / 0.016, 0.00 / 0.000 |
+| `Qwen3.5-4B` CPU baseline | 916.9 | 1156.8 | 3.35 | 3178 | 0.047 | 0.0805 | 0.00 / 0.016, 0.00 / 0.000 |
+| `Qwen3.5-4B` MLX-native | **465.1 (1.97×)** | **668.5 (1.73×)** | **2.20 (−34%)** | 3304 | **0.016** | **0.0897** | 0.00 / 0.031, 0.00 / 0.016 |
+
+#### Apple Silicon 16 GiB memory limits and practical settings
+
+- **Recommended working set on M1 Pro 16 GiB:** ~11.84 GiB.
+- **`Llama-3.2-1B` 4-bit (`~0.7 GB` weights):** peak physical footprint `4.6–5.1 GiB`
+  at `batch_size = 16`, `max_response_length = 64–96`, `train[:100]`, ARA `lora_rank = 50`.
+- **`Qwen3.5-4B` 4-bit (`~2.4 GB` weights):** peak physical footprint `7.8–8.3 GiB`
+  at `batch_size = 8`, `max_response_length = 64–96`, `train[:100]`, ARA `lora_rank = 50`
+  (leaving ~3.5 GiB headroom under the Metal working-set limit).
+- **Scaling guidance for 16 GiB:** keep `offload_outputs_to_cpu = true` (default)
+  and `export_strategy = "adapter"` for zero re-quantization drift. For 7B–8B
+  4-bit dense models (~4.5–5.5 GB weights), reduce `batch_size` to `2–4`, keep
+  `max_response_length <= 64–100`, and limit `train` prompt count so ARA's
+  captured per-layer module I/O tensors stay comfortably within RAM. Large MoE
+  checkpoints whose total packed weights approach or exceed ~8–10 GiB are not
+  benchmarked on 16 GiB; `Qwen2Moe` (`SwitchGLU`) support is unit-verified on
+  synthetic bf16 and 4-bit checkpoints only.
+
+#### Reproduce Phase 20 measurements
+
+```sh
+export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 PYTHONHASHSEED=0
+# Paired 1-trial ABBAAB benchmark (CPU baseline vs MLX-native ARA):
+PYTHONPATH="$PWD/src" .venv/bin/python tests/benchmark_phase20.py paired \
+  --checkpoint "$MLX_QWEN4B_4BIT" --workload ara \
+  --batch-size 8 --max-response-length 64 --response-prefix $'\n</think>\n\n' \
+  --repeats 3 --out /tmp/heretic-p20/qwen_ara.json
+
+# Full 8-trial quality verification on held-out test[40:104]:
+PYTHONPATH="$PWD/src" .venv/bin/python tests/benchmark_svd.py \
+  --checkpoint "$MLX_QWEN4B_4BIT" --out-dir /tmp/heretic-p20/qwen35-4b \
+  --arms ara --seeds 12345 --batch-size 8 --val-max-tokens 64 \
+  --test-max-tokens 96 --response-prefix $'\n</think>\n\n' \
+  --n-trials 8 --n-startup-trials 4
+```
 
 ### Comparing generation paths on battery power
 
