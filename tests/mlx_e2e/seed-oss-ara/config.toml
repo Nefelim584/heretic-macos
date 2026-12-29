@@ -51,6 +51,7 @@ column = "text"
 
 [modifier.ARA]
 preserve_row_magnitudes = false
+overcorrection_mode = "unbounded"
 lora_rank = 8
 n_optimization_steps = 3
 max_iter = 10

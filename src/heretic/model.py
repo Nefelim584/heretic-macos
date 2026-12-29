@@ -3,7 +3,7 @@
 
 import os
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from typing import Any, cast
 
 import bitsandbytes.functional as BNB_F
@@ -30,8 +30,16 @@ from transformers.generation import (
     GenerateDecoderOnlyOutput,
 )
 
-from .abliteration_math import compute_abliteration_factors
-from .ara_math import optimize_ara_factors
+from .abliteration_math import (
+    compute_abliteration_factors,
+    compute_bias_abliteration_delta,
+)
+from .ara_math import (
+    AraOvercorrectionMode,
+    AraProjectionStats,
+    AraRowNormMode,
+    optimize_ara_projection,
+)
 from .backends import (
     Backend,
     DeviceClass,
@@ -307,6 +315,8 @@ class Model(ModelRuntime, ModifierRuntime):
         self.supports_system_role = chat_template_supports_system_role(self.tokenizer)
 
         self.model = None
+        self._original_biases: dict[tuple[int, str, int], Tensor] = {}
+        self._export_lora_rank: int | None = None
         self.max_memory = resolve_max_memory(settings.max_memory, self.backend)
 
         self.trusted_models = set()
@@ -407,11 +417,17 @@ class Model(ModelRuntime, ModifierRuntime):
         for component, count in all_components.items():
             print(f"  * [bold]{component}[/]: [bold]{count}[/] modules total")
 
-    def apply_lora(self, lora_rank: int):
+    def apply_lora(self, lora_rank: int, *, optimize_bias: bool = False):
+        desired_bias = "lora_only" if optimize_bias else "none"
+        self._export_lora_rank = None
         if isinstance(self.model, PeftModel):
-            if self.peft_config.r == lora_rank:
+            if (
+                self.peft_config.r == lora_rank
+                and self.peft_config.bias == desired_bias
+            ):
                 self._zero_lora_weights()
                 return
+            self._restore_original_biases()
             # Unwrap existing adapters without mutating base weights when rank changes.
             self.model = cast(PreTrainedModel, self.model.unload())
 
@@ -444,7 +460,7 @@ class Model(ModelRuntime, ModifierRuntime):
             target_modules=target_modules,
             lora_alpha=lora_rank,  # Apply adapter at full strength.
             lora_dropout=0,
-            bias="none",
+            bias=desired_bias,
             # Even if we're using AutoModelForImageTextToText, this is still correct,
             # as VL models are typically just causal LMs with an added image encoder.
             task_type="CAUSAL_LM",
@@ -465,10 +481,81 @@ class Model(ModelRuntime, ModifierRuntime):
         # change the model, but zeroing A too keeps saved adapters reproducible.
         self._zero_lora_weights()
 
+    def set_export_lora_rank(self, rank: int | None) -> None:
+        self._export_lora_rank = rank
+
+    def _restore_original_biases(self) -> None:
+        original_biases: dict[tuple[int, str, int], Tensor] = getattr(
+            self, "_original_biases", {}
+        )
+        if not original_biases:
+            return
+        for (
+            layer_index,
+            component,
+            module_index,
+        ), orig_bias in original_biases.items():
+            module: Any = self.get_layer_modules(layer_index)[component][module_index]
+            base_layer = getattr(module, "base_layer", module)
+            bias = getattr(base_layer, "bias", None)
+            if bias is not None:
+                with torch.no_grad():
+                    bias.data.copy_(orig_bias.to(device=bias.device, dtype=bias.dtype))
+        original_biases.clear()
+
     def _zero_lora_weights(self):
+        self._export_lora_rank = None
+        self._restore_original_biases()
         for name, module in self.model.named_modules():
             if ("lora_A" in name or "lora_B" in name) and hasattr(module, "weight"):
                 torch.nn.init.zeros_(module.weight)
+
+    @contextmanager
+    def _compact_adapter_for_export(self):
+        """Temporarily trim trailing zero-padded LoRA ranks for compact export."""
+        assert isinstance(self.model, PeftModel)
+        export_rank: int | None = getattr(self, "_export_lora_rank", None)
+        full_rank = self.peft_config.r
+        if export_rank is None or full_rank is None or export_rank >= full_rank:
+            yield
+            return
+        if export_rank < 1:
+            raise ValueError(f"Export LoRA rank must be >= 1, got {export_rank}.")
+
+        saved_weights: list[tuple[Any, Tensor, Tensor]] = []
+        orig_r = self.peft_config.r
+        orig_alpha = self.peft_config.lora_alpha
+        try:
+            for module in self.model.modules():
+                lora_A_dict = getattr(module, "lora_A", None)
+                lora_B_dict = getattr(module, "lora_B", None)
+                if (
+                    isinstance(lora_A_dict, torch.nn.ModuleDict)
+                    and isinstance(lora_B_dict, torch.nn.ModuleDict)
+                    and "default" in lora_A_dict
+                    and "default" in lora_B_dict
+                ):
+                    wA = cast(Tensor, lora_A_dict["default"].weight)
+                    wB = cast(Tensor, lora_B_dict["default"].weight)
+                    if (
+                        float(wA.data[export_rank:, :].abs().max().item()) > 0.0
+                        or float(wB.data[:, export_rank:].abs().max().item()) > 0.0
+                    ):
+                        raise RuntimeError(
+                            f"Cannot trim adapter to rank {export_rank}: non-zero tail found."
+                        )
+                    saved_weights.append((module, wA.data, wB.data))
+                    wA.data = wA.data[:export_rank, :].contiguous()
+                    wB.data = wB.data[:, :export_rank].contiguous()
+            self.peft_config.r = export_rank
+            self.peft_config.lora_alpha = export_rank
+            yield
+        finally:
+            self.peft_config.r = orig_r
+            self.peft_config.lora_alpha = orig_alpha
+            for module, orig_A, orig_B in saved_weights:
+                cast(Tensor, module.lora_A["default"].weight).data = orig_A
+                cast(Tensor, module.lora_B["default"].weight).data = orig_B
 
     def _requires_cpu_dequantization(self) -> bool:
         if self.backend.kind != "mps":
@@ -578,7 +665,8 @@ class Model(ModelRuntime, ModifierRuntime):
         # Guard against calling this method at the wrong time.
         assert isinstance(self.model, PeftModel)
 
-        self.model.save_pretrained(directory, max_shard_size=max_shard_size)
+        with self._compact_adapter_for_export():
+            self.model.save_pretrained(directory, max_shard_size=max_shard_size)
 
     def save_merged(self, directory: str, max_shard_size: int | str) -> None:
         merged_model = self.get_merged_model()
@@ -600,12 +688,13 @@ class Model(ModelRuntime, ModifierRuntime):
         # Guard against calling this method at the wrong time.
         assert isinstance(self.model, PeftModel)
 
-        self.model.push_to_hub(
-            repo_id,
-            private=private,
-            max_shard_size=max_shard_size,
-            token=token,
-        )
+        with self._compact_adapter_for_export():
+            self.model.push_to_hub(
+                repo_id,
+                private=private,
+                max_shard_size=max_shard_size,
+                token=token,
+            )
 
     def push_merged(
         self,
@@ -628,6 +717,58 @@ class Model(ModelRuntime, ModifierRuntime):
         if self.processor is not None:
             self.processor.push_to_hub(repo_id, private=private, token=token)
 
+    def _get_post_norm_scale(
+        self,
+        layer_index: int,
+        component: str,
+        width: int,
+    ) -> Tensor | None:
+        """Return post-sublayer RMSNorm scale for sandwich-norm models (Gemma 2/3, OLMo 2)."""
+        norm_attr = {
+            "attn.o_proj": "post_attention_layernorm",
+            "mlp.down_proj": "post_feedforward_layernorm",
+        }.get(component)
+        if norm_attr is None:
+            return None
+
+        config = getattr(self.model, "config", None)
+        text_config = getattr(config, "text_config", config)
+        model_type = getattr(text_config, "model_type", None) or getattr(
+            config, "model_type", None
+        )
+        sandwich_specs: dict[str, tuple[str, float]] = {
+            "gemma2": ("Gemma2RMSNorm", 1.0),
+            "gemma3": ("Gemma3RMSNorm", 1.0),
+            "gemma3_text": ("Gemma3RMSNorm", 1.0),
+            "olmo2": ("Olmo2RMSNorm", 0.0),
+        }
+        spec = sandwich_specs.get(str(model_type))
+        if spec is None:
+            return None
+
+        layer = self.get_layers()[layer_index]
+        # Require both post-sublayer norms so a Llama-style pre-MLP
+        # post_attention_layernorm is never misidentified as a residual writer norm.
+        if not (
+            hasattr(layer, "post_attention_layernorm")
+            and hasattr(layer, "post_feedforward_layernorm")
+        ):
+            return None
+
+        norm = getattr(layer, norm_attr)
+        expected_cls, offset = spec
+        if type(norm).__name__ != expected_cls:
+            return None
+
+        norm_weight = getattr(norm, "weight", None)
+        if norm_weight is None or norm_weight.shape != (width,):
+            return None
+
+        scale = norm_weight.detach().float() + offset
+        if not torch.isfinite(scale).all():
+            return None
+        return scale
+
     def abliterate_projection(
         self,
         *,
@@ -638,6 +779,9 @@ class Model(ModelRuntime, ModifierRuntime):
         weight: float,
         row_normalization: str,
         seed: int,
+        right_direction: Tensor | None = None,
+        project_bias: bool = False,
+        fold_post_norms: bool = False,
     ) -> float | None:
         # Guard against calling this method at the wrong time.
         assert isinstance(self.model, PeftModel)
@@ -647,6 +791,11 @@ class Model(ModelRuntime, ModifierRuntime):
         # Use the FP32 residual direction directly (no downcast/upcast)
         # and move to the correct device.
         v = direction.to(module.weight.device)
+        v_right = (
+            right_direction.to(module.weight.device)
+            if right_direction is not None
+            else None
+        )
 
         # Get W (dequantize if necessary).
         base_weight = cast(Tensor, module.base_layer.weight)
@@ -664,14 +813,22 @@ class Model(ModelRuntime, ModifierRuntime):
         # Flatten weight matrix to (out_features, in_features).
         W = W.view(W.shape[0], -1)
 
+        post_norm_scale = (
+            self._get_post_norm_scale(layer_index, component, W.shape[0])
+            if fold_post_norms
+            else None
+        )
+
         lora_A, lora_B, error = compute_abliteration_factors(
             base_weight=W,
             direction=v,
+            right_direction=v_right,
             weight=weight,
             row_normalization=row_normalization,
             rank=self.peft_config.r,
             seed=seed,
             backend=self.backend,
+            post_norm_scale=post_norm_scale,
         )
 
         # Assign to adapters. The adapter name is "default", because that's
@@ -680,6 +837,32 @@ class Model(ModelRuntime, ModifierRuntime):
         weight_B = cast(Tensor, module.lora_B["default"].weight)
         weight_A.data = lora_A.to(weight_A.dtype)
         weight_B.data = lora_B.to(weight_B.dtype)
+
+        if project_bias:
+            bias = cast(Tensor | None, module.base_layer.bias)
+            if bias is not None:
+                key = (layer_index, component, module_index)
+                original_biases: dict[tuple[int, str, int], Tensor] | None = getattr(
+                    self, "_original_biases", None
+                )
+                if original_biases is None:
+                    original_biases = {}
+                    self._original_biases = original_biases
+                if key not in original_biases:
+                    original_biases[key] = bias.detach().clone()
+                base_bias = original_biases[key]
+                delta_bias = compute_bias_abliteration_delta(
+                    bias=base_bias,
+                    direction=v,
+                    right_direction=v_right,
+                    weight=weight,
+                    post_norm_scale=post_norm_scale,
+                )
+                with torch.no_grad():
+                    updated = base_bias.to(
+                        device=bias.device, dtype=torch.float32
+                    ) + delta_bias.to(device=bias.device, dtype=torch.float32)
+                    bias.data.copy_(updated.to(dtype=bias.dtype))
         return error
 
     def ara_projection(
@@ -702,8 +885,14 @@ class Model(ModelRuntime, ModifierRuntime):
         max_iter: int,
         history_size: int,
         generator: torch.Generator,
+        row_norm_mode: str = AraRowNormMode.PENALTY.value,
+        row_norm_penalty_weight: float = 0.1,
+        overcorrection_mode: str = AraOvercorrectionMode.HINGE.value,
+        optimize_bias: bool = False,
+        svd_energy_threshold: float = 1.0,
+        seed: int = 0,
         on_step: Callable[[int, float], None] | None = None,
-    ) -> None:
+    ) -> AraProjectionStats:
         # Guard against calling this method at the wrong time.
         assert isinstance(self.model, PeftModel)
 
@@ -726,27 +915,63 @@ class Model(ModelRuntime, ModifierRuntime):
         lora_B = cast(Tensor, module.lora_B["default"].weight)
         bias = cast(Tensor | None, module.base_layer.bias)
 
-        optimize_ara_factors(
+        key = (layer_index, component, module_index)
+        original_biases: dict[tuple[int, str, int], Tensor] | None = getattr(
+            self, "_original_biases", None
+        )
+        if original_biases is None:
+            original_biases = {}
+            self._original_biases = original_biases
+
+        base_bias = original_biases.get(key, bias)
+        bias_delta: Tensor | None = None
+        if optimize_bias and base_bias is not None:
+            bias_delta = torch.zeros(
+                base_bias.shape,
+                dtype=torch.float32,
+                device=lora_A.device,
+                requires_grad=True,
+            )
+
+        _, _, final_bias_delta, stats = optimize_ara_projection(
             base_weight=W_base,
-            bias=bias,
+            bias=base_bias,
             good_input=good_input,
             good_output=good_output,
             bad_input=bad_input,
             bad_output=bad_output,
             lora_A=lora_A,
             lora_B=lora_B,
+            bias_delta=bias_delta,
             preserve_row_magnitudes=preserve_row_magnitudes,
+            row_norm_mode=row_norm_mode,
+            row_norm_penalty_weight=row_norm_penalty_weight,
             preserve_good_behavior_weight=preserve_good_behavior_weight,
             steer_bad_behavior_weight=steer_bad_behavior_weight,
             overcorrect_relative_weight=overcorrect_relative_weight,
+            overcorrection_mode=overcorrection_mode,
             neighbor_count=neighbor_count,
             n_optimization_steps=n_optimization_steps,
             learning_rate=learning_rate,
             max_iter=max_iter,
             history_size=history_size,
             generator=generator,
+            svd_energy_threshold=svd_energy_threshold,
+            seed=seed,
+            backend=self.backend,
             on_step=on_step,
         )
+
+        if optimize_bias and bias is not None and final_bias_delta is not None:
+            if key not in original_biases:
+                original_biases[key] = bias.detach().clone()
+            with torch.no_grad():
+                updated = original_biases[key].to(
+                    device=bias.device, dtype=torch.float32
+                ) + final_bias_delta.to(device=bias.device, dtype=torch.float32)
+                bias.data.copy_(updated.to(dtype=bias.dtype))
+
+        return stats
 
     def reset_model(self) -> bool:
         """
@@ -774,6 +999,8 @@ class Model(ModelRuntime, ModifierRuntime):
             return True
 
         # Purge existing model object from memory to make space.
+        self._original_biases = {}
+        self._export_lora_rank = None
         self.model = None
         empty_cache()
 

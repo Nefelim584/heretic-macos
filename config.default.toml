@@ -3,7 +3,7 @@
 
 # Leave runtime unset for the platform default: "mlx" on Apple Silicon with
 # Python 3.11+, "torch" elsewhere. Set explicitly to override the default.
-# MLX requires a compatible checkpoint and Metal access (see docs/mlx.md).
+# MLX requires a compatible checkpoint and Metal access (see REFERENCE.md).
 # runtime = "mlx"
 
 # List of PyTorch dtypes to try when loading model tensors.
@@ -340,10 +340,45 @@ column = "text"
 
 
 [modifier.ARA]
-# Whether to renormalize the rows of the modified matrices to preserve
-# the original matrices' row magnitudes. This is believed to improve
-# intelligence retention (see Lai 2025, "Magnitude-Preserving Orthogonal Ablation").
+# Whether to preserve the original matrices' row magnitudes during ARA.
+# This is believed to improve intelligence retention (see Lai 2025,
+# "Magnitude-Preserving Orthogonal Ablation").
 preserve_row_magnitudes = true
+
+# How preserve_row_magnitudes is enforced:
+# - "penalty": explicit relative row-norm deviation penalty in the objective
+#   without hidden output rescaling (loss matches inference exactly; default).
+# - "reproject": row-normalized loss followed by post-L-BFGS rank-r SVD
+#   reprojection of diag(s)(W + BA) - W (MPOA-style).
+# - "loss_only": legacy loss-only rescaling (kept for comparison/reproduction).
+row_norm_mode = "penalty"
+
+# Weight of the relative row-norm penalty when row_norm_mode = "penalty".
+row_norm_penalty_weight = 0.1
+
+# How the bad-behavior repulsion term is bounded in ara_loss:
+# - "hinge": smooth hinge capping bad-cluster repulsion at 1.5x reference distance (default).
+# - "triplet": smooth coercive triplet margin (stops once d_bad - d_good >= d_ref).
+# - "cosine": penalizes positive cosine alignment with original bad outputs.
+# - "unbounded": legacy d_good - oc * d_bad (can diverge when oc > 1).
+overcorrection_mode = "hinge"
+
+# Optional fixed per-component multipliers for steer_bad_behavior_weight
+# (e.g. { "attn.o_proj" = 1.0, "mlp.down_proj" = 0.0 } to skip MLP edits).
+# component_weights = { "attn.o_proj" = 1.0, "mlp.down_proj" = 1.0 }
+
+# Whether Optuna searches separate steering weights per modifiable component
+# (allowing mlp.down_proj to clamp to 0, as in Abliteration).
+optimize_component_weights = false
+
+# Whether to jointly optimize a rank-0 additive bias delta on linear projections
+# that have a bias term. On MLX, bias edits require export_strategy = "merge".
+optimize_bias = false
+
+# Optional post-hoc exact SVD energy threshold in (0, 1] applied to each
+# optimized LoRA product B @ A. Set below 1.0 (e.g. 0.99) to truncate trailing
+# singular values and export a compact adapter of the resulting max rank.
+svd_energy_threshold = 1.0
 
 # The rank of the LoRA adapter to use.
 # While mathematically, ARA is of "arbitrary" rank, experiments have shown that

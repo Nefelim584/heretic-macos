@@ -103,4 +103,4 @@ jobs:
       # No end-to-end hash checks on hosted macOS runners: Metal is not
       # exposed, so CPU-fallback output never matches hashes recorded on a
       # real MPS machine (SHA256SUMS.macos). macOS end-to-end runs are a
-      # local maintainer check; see tests/README.md, section 3.
+      # local maintainer check via tests/generate_macos_hashes.py and tests/run_tests.py.

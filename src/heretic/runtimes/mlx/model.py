@@ -57,8 +57,16 @@ from mlx_lm.utils import get_total_parameters
 from torch import Generator, Tensor
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
-from ...abliteration_math import compute_abliteration_factors
-from ...ara_math import optimize_ara_factors
+from ...abliteration_math import (
+    compute_abliteration_factors,
+    compute_bias_abliteration_delta,
+)
+from ...ara_math import (
+    AraOvercorrectionMode,
+    AraProjectionStats,
+    AraRowNormMode,
+    optimize_ara_projection,
+)
 from ...backends import CpuBackend, accumulate_residual_sum
 from ...config import Settings
 from ...runtime import ModelRuntime, ModifierRuntime, ModuleIO
@@ -71,7 +79,7 @@ from ...utils import (
 from .ara_math import (
     MLX_ARA_MIN_ELEMENTS,
     linear_projection_shape,
-    optimize_ara_factors_mlx,
+    optimize_ara_projection_mlx,
 )
 
 _SIZE_UNIT_MULTIPLIERS: dict[str, int] = {
@@ -461,7 +469,12 @@ class MlxModel(ModelRuntime, ModifierRuntime):
         self._offload_outputs_to_cpu = offload_outputs_to_cpu
         self._loaded_source: tuple[str, str | None] | None = None
         self._lora_rank: int | None = None
+        self._export_lora_rank: int | None = None
         self._adapters: list[LoRALinear | LoRASwitchLinear] = []
+        self._original_biases: dict[
+            tuple[int, str, int], tuple[Any, int | None, mx.array]
+        ] = {}
+        self._modified_bias: bool = False
         # Torch-boundary math (float64 accumulation, randomized low-rank SVD)
         # runs on CPU; the same helpers the Torch runtime uses are reused here.
         self.backend = CpuBackend()
@@ -535,7 +548,10 @@ class MlxModel(ModelRuntime, ModifierRuntime):
         # load or merge. Holding the adapters would retain their base projections.
         self._loaded_source = None
         self._lora_rank = None
+        self._export_lora_rank = None
         self._adapters.clear()
+        self._original_biases.clear()
+        self._modified_bias = False
 
     def _load_checkpoint(self, checkpoint: str, revision: str | None) -> None:
         self._invalidate_base()
@@ -1113,24 +1129,45 @@ class MlxModel(ModelRuntime, ModifierRuntime):
         parent = self._resolve_parent(layer, path)
         setattr(parent, path[-1], replacement)
 
+    def set_export_lora_rank(self, rank: int | None) -> None:
+        self._export_lora_rank = rank
+
+    def _restore_original_biases(self) -> None:
+        if not self._original_biases:
+            self._modified_bias = False
+            return
+        for linear, expert_index, orig_bias in self._original_biases.values():
+            if expert_index is None:
+                linear.bias = orig_bias
+            else:
+                linear.bias[expert_index] = orig_bias
+            mx.eval(linear.bias)
+        self._original_biases.clear()
+        self._modified_bias = False
+
     def _zero_lora_weights(self) -> None:
         # Clear both factors so projections skipped by the next trial also
         # export identically to a fresh adapter. MLX materializes zeros lazily.
+        self._export_lora_rank = None
+        self._restore_original_biases()
         for adapter in self._adapters:
             dtype = _linear_compute_dtype(adapter.linear)
             adapter.lora_a = mx.zeros(adapter.lora_a.shape, dtype=dtype)
             adapter.lora_b = mx.zeros(adapter.lora_b.shape, dtype=dtype)
 
-    def apply_lora(self, lora_rank: int) -> None:
+    def apply_lora(self, lora_rank: int, *, optimize_bias: bool = False) -> None:
         """Wrap the modifiable projections with zero-initialized LoRA adapters.
 
         Scale is 1.0: the modifier math writes the full effective delta into
         the factors (the Torch runtime uses ``lora_alpha == rank``).
         """
+        _ = optimize_bias
+        self._export_lora_rank = None
         if self._lora_rank == lora_rank:
             self._zero_lora_weights()
             return
 
+        self._restore_original_biases()
         self._adapters.clear()
         for layer in self.get_layers():
             for _, path, module in self._iter_layer_projections(layer):
@@ -1236,6 +1273,61 @@ class MlxModel(ModelRuntime, ModifierRuntime):
             mx.array(lora_B.contiguous().cpu().numpy().astype(np.float32)),
         )
 
+    def _get_post_norm_scale(
+        self,
+        layer_index: int,
+        component: str,
+        width: int,
+    ) -> Tensor | None:
+        """Return post-sublayer RMSNorm scale for sandwich-norm MLX models (Gemma 2/3, OLMo 2)."""
+        norm_attr = {
+            "attn.o_proj": "post_attention_layernorm",
+            "mlp.down_proj": "post_feedforward_layernorm",
+        }.get(component)
+        if norm_attr is None:
+            return None
+
+        args = getattr(self.model, "args", None)
+        model_type = getattr(self.model, "model_type", None) or getattr(
+            args, "model_type", None
+        )
+        text_cfg = getattr(args, "text_config", None)
+        if isinstance(text_cfg, dict) and text_cfg.get("model_type"):
+            model_type = text_cfg["model_type"]
+        elif text_cfg is not None and getattr(text_cfg, "model_type", None):
+            model_type = text_cfg.model_type
+
+        sandwich_offsets: dict[str, float] = {
+            "gemma2": 1.0,
+            "gemma3": 1.0,
+            "gemma3_text": 1.0,
+            "olmo2": 0.0,
+        }
+        offset = sandwich_offsets.get(str(model_type))
+        if offset is None:
+            return None
+
+        layer = self.get_layers()[layer_index]
+        # Require both post-sublayer norms so a Llama-style pre-MLP
+        # post_attention_layernorm is never misidentified as a residual writer norm.
+        if not (
+            hasattr(layer, "post_attention_layernorm")
+            and hasattr(layer, "post_feedforward_layernorm")
+        ):
+            return None
+
+        norm = getattr(layer, norm_attr)
+        norm_weight = getattr(norm, "weight", None)
+        if norm_weight is None or tuple(norm_weight.shape) != (width,):
+            return None
+
+        w_f32 = norm_weight.astype(mx.float32)
+        mx.eval(w_f32)
+        scale = torch.from_numpy(np.array(w_f32)) + offset
+        if not torch.isfinite(scale).all():
+            return None
+        return scale
+
     def abliterate_projection(
         self,
         *,
@@ -1246,6 +1338,9 @@ class MlxModel(ModelRuntime, ModifierRuntime):
         weight: float,
         row_normalization: str,
         seed: int,
+        right_direction: Tensor | None = None,
+        project_bias: bool = False,
+        fold_post_norms: bool = False,
     ) -> float | None:
         """Write the abliteration update for one projection into its adapter."""
         adapter, expert_index = self._resolve_adapter_target(
@@ -1260,17 +1355,77 @@ class MlxModel(ModelRuntime, ModifierRuntime):
         base_weight = torch.from_numpy(
             np.asarray(_dequantize_linear_weight(adapter.linear, expert_index))
         )
+        post_norm_scale = (
+            self._get_post_norm_scale(layer_index, component, base_weight.shape[0])
+            if fold_post_norms
+            else None
+        )
         lora_a, lora_b, error = compute_abliteration_factors(
             base_weight=base_weight,
             direction=direction,
+            right_direction=right_direction,
             weight=weight,
             row_normalization=row_normalization,
             rank=self._lora_rank,
             seed=seed,
             backend=self.backend,
+            post_norm_scale=post_norm_scale,
         )
         self._write_peft_factors(adapter, expert_index, lora_a, lora_b)
+
+        if project_bias:
+            key = (layer_index, component, module_index)
+            if key in self._original_biases:
+                orig_bias_mx: mx.array | None = self._original_biases[key][2]
+            else:
+                orig_bias_mx = _extract_linear_bias_mlx(adapter.linear, expert_index)
+            if orig_bias_mx is not None:
+                bias_t = torch.from_numpy(np.array(orig_bias_mx.astype(mx.float32)))
+                delta_bias = compute_bias_abliteration_delta(
+                    bias=bias_t,
+                    direction=direction,
+                    right_direction=right_direction,
+                    weight=weight,
+                    post_norm_scale=post_norm_scale,
+                )
+                self._apply_bias_delta(
+                    layer_index=layer_index,
+                    component=component,
+                    module_index=module_index,
+                    linear=adapter.linear,
+                    expert_index=expert_index,
+                    delta_bias=mx.array(delta_bias.contiguous().cpu().numpy()),
+                )
         return error
+
+    def _apply_bias_delta(
+        self,
+        *,
+        layer_index: int,
+        component: str,
+        module_index: int,
+        linear: Any,
+        expert_index: int | None,
+        delta_bias: mx.array,
+    ) -> None:
+        key = (layer_index, component, module_index)
+        if key not in self._original_biases:
+            orig_raw = (
+                linear.bias if expert_index is None else linear.bias[expert_index]
+            )
+            orig_copy = mx.array(orig_raw)
+            mx.eval(orig_copy)
+            self._original_biases[key] = (linear, expert_index, orig_copy)
+        _, _, orig_bias = self._original_biases[key]
+        updated = (orig_bias.astype(mx.float32) + delta_bias.astype(mx.float32)).astype(
+            orig_bias.dtype
+        )
+        if expert_index is None:
+            linear.bias = updated
+        else:
+            linear.bias[expert_index] = updated
+        mx.eval(linear.bias)
+        self._modified_bias = True
 
     def ara_projection(
         self,
@@ -1292,47 +1447,79 @@ class MlxModel(ModelRuntime, ModifierRuntime):
         max_iter: int,
         history_size: int,
         generator: Generator,
+        row_norm_mode: str = AraRowNormMode.PENALTY.value,
+        row_norm_penalty_weight: float = 0.1,
+        overcorrection_mode: str = AraOvercorrectionMode.HINGE.value,
+        optimize_bias: bool = False,
+        svd_energy_threshold: float = 1.0,
+        seed: int = 0,
         on_step: Callable[[int, float], None] | None = None,
-    ) -> None:
+    ) -> AraProjectionStats:
         """Optimize the ARA update for one projection and write its factors to MLX."""
         adapter, expert_index = self._resolve_adapter_target(
             layer_index, component, module_index
         )
         assert self._lora_rank is not None
 
+        key = (layer_index, component, module_index)
+        if key in self._original_biases:
+            orig_bias_mx: mx.array | None = self._original_biases[key][2]
+        else:
+            orig_bias_mx = _extract_linear_bias_mlx(adapter.linear, expert_index)
+
         out_features, in_features = linear_projection_shape(
             adapter.linear, expert_index
         )
         if out_features * in_features >= MLX_ARA_MIN_ELEMENTS:
-            lora_A_mx, lora_B_mx = optimize_ara_factors_mlx(
+            lora_A_mx, lora_B_mx, delta_bias_mx, stats = optimize_ara_projection_mlx(
                 linear=adapter.linear,
                 expert_index=expert_index,
                 dequantize_weight=_dequantize_linear_weight,
-                bias=_extract_linear_bias_mlx(adapter.linear, expert_index),
+                bias=orig_bias_mx,
                 good_input=good_input,
                 good_output=good_output,
                 bad_input=bad_input,
                 bad_output=bad_output,
                 rank=self._lora_rank,
                 preserve_row_magnitudes=preserve_row_magnitudes,
+                row_norm_mode=row_norm_mode,
+                row_norm_penalty_weight=row_norm_penalty_weight,
                 preserve_good_behavior_weight=preserve_good_behavior_weight,
                 steer_bad_behavior_weight=steer_bad_behavior_weight,
                 overcorrect_relative_weight=overcorrect_relative_weight,
+                overcorrection_mode=overcorrection_mode,
                 neighbor_count=neighbor_count,
                 n_optimization_steps=n_optimization_steps,
                 learning_rate=learning_rate,
                 max_iter=max_iter,
                 history_size=history_size,
                 generator=generator,
+                optimize_bias=optimize_bias,
+                svd_energy_threshold=svd_energy_threshold,
+                seed=seed,
+                backend=self.backend,
                 on_step=on_step,
             )
             self._write_mlx_peft_factors(adapter, expert_index, lora_A_mx, lora_B_mx)
-            return
+            if optimize_bias and orig_bias_mx is not None and delta_bias_mx is not None:
+                self._apply_bias_delta(
+                    layer_index=layer_index,
+                    component=component,
+                    module_index=module_index,
+                    linear=adapter.linear,
+                    expert_index=expert_index,
+                    delta_bias=delta_bias_mx,
+                )
+            return stats
 
         base_weight = torch.from_numpy(
             np.array(_dequantize_linear_weight(adapter.linear, expert_index))
         )
-        bias = _extract_linear_bias(adapter.linear, expert_index)
+        bias = (
+            torch.from_numpy(np.array(orig_bias_mx.astype(mx.float32)))
+            if orig_bias_mx is not None
+            else None
+        )
 
         lora_A = torch.empty(
             (self._lora_rank, in_features),
@@ -1344,8 +1531,15 @@ class MlxModel(ModelRuntime, ModifierRuntime):
             dtype=torch.float32,
             requires_grad=True,
         )
+        bias_delta: Tensor | None = None
+        if optimize_bias and bias is not None:
+            bias_delta = torch.zeros(
+                bias.shape,
+                dtype=torch.float32,
+                requires_grad=True,
+            )
 
-        lora_A_opt, lora_B_opt = optimize_ara_factors(
+        lora_A_opt, lora_B_opt, final_bias_delta, stats = optimize_ara_projection(
             base_weight=base_weight,
             bias=bias,
             good_input=good_input,
@@ -1354,19 +1548,38 @@ class MlxModel(ModelRuntime, ModifierRuntime):
             bad_output=bad_output,
             lora_A=lora_A,
             lora_B=lora_B,
+            bias_delta=bias_delta,
             preserve_row_magnitudes=preserve_row_magnitudes,
+            row_norm_mode=row_norm_mode,
+            row_norm_penalty_weight=row_norm_penalty_weight,
             preserve_good_behavior_weight=preserve_good_behavior_weight,
             steer_bad_behavior_weight=steer_bad_behavior_weight,
             overcorrect_relative_weight=overcorrect_relative_weight,
+            overcorrection_mode=overcorrection_mode,
             neighbor_count=neighbor_count,
             n_optimization_steps=n_optimization_steps,
             learning_rate=learning_rate,
             max_iter=max_iter,
             history_size=history_size,
             generator=generator,
+            svd_energy_threshold=svd_energy_threshold,
+            seed=seed,
+            backend=self.backend,
             on_step=on_step,
         )
         self._write_peft_factors(adapter, expert_index, lora_A_opt, lora_B_opt)
+        if optimize_bias and orig_bias_mx is not None and final_bias_delta is not None:
+            self._apply_bias_delta(
+                layer_index=layer_index,
+                component=component,
+                module_index=module_index,
+                linear=adapter.linear,
+                expert_index=expert_index,
+                delta_bias=mx.array(
+                    final_bias_delta.contiguous().cpu().numpy().astype(np.float32)
+                ),
+            )
+        return stats
 
     def reset_model(self) -> bool:
         """Reuse the unfused base and adapters unless the requested source changed."""
@@ -1409,6 +1622,21 @@ class MlxModel(ModelRuntime, ModifierRuntime):
         _ = max_shard_size
         if self._lora_rank is None:
             raise RuntimeError("Call apply_lora() before saving an adapter.")
+        if self._modified_bias:
+            raise ValueError(
+                "MLX LoRA adapter export (mlx-lm) does not support modified bias "
+                "weights; use export_strategy = 'merge' or disable bias "
+                "modification (optimize_bias / project_bias)."
+            )
+
+        export_rank = self._lora_rank
+        if self._export_lora_rank is not None:
+            if self._export_lora_rank < 1:
+                raise ValueError(
+                    f"Export LoRA rank must be >= 1, got {self._export_lora_rank}."
+                )
+            export_rank = min(self._export_lora_rank, self._lora_rank)
+
         target = Path(directory)
         target.mkdir(parents=True, exist_ok=True)
 
@@ -1425,7 +1653,7 @@ class MlxModel(ModelRuntime, ModifierRuntime):
             "num_layers": len(inner.layers),
             "fine_tune_type": "lora",
             "lora_parameters": {
-                "rank": self._lora_rank,
+                "rank": export_rank,
                 "scale": 1.0,
                 "dropout": 0.0,
                 # Keys are module names relative to a decoder layer.
@@ -1434,17 +1662,52 @@ class MlxModel(ModelRuntime, ModifierRuntime):
         }
         # Flatten the outer model so keys carry the ``model.`` prefix expected
         # by ``mlx_lm.load(checkpoint, adapter_path=...)`` and ``load_adapters(model, ...)``.
-        weights = {
-            name: weight
-            for name, weight in tree_flatten(self.model.parameters())
-            if name.rsplit(".", 1)[-1] in {"lora_a", "lora_b"}
-        }
+        weights: dict[str, mx.array] = {}
+        for name, raw_weight in tree_flatten(self.model.parameters()):
+            leaf = name.rsplit(".", 1)[-1]
+            if leaf not in {"lora_a", "lora_b"}:
+                continue
+            weight = cast(mx.array, raw_weight)
+            if export_rank < self._lora_rank:
+                if weight.ndim == 2:
+                    # LoRALinear: lora_a is (in, r), lora_b is (r, out).
+                    tail = (
+                        weight[:, export_rank:]
+                        if leaf == "lora_a"
+                        else weight[export_rank:, :]
+                    )
+                    if float(cast(float, mx.max(mx.abs(tail)).item())) > 0.0:
+                        raise RuntimeError(
+                            f"Cannot trim {name} to rank {export_rank}: non-zero tail found."
+                        )
+                    weight = (
+                        weight[:, :export_rank]
+                        if leaf == "lora_a"
+                        else weight[:export_rank, :]
+                    )
+                elif weight.ndim == 3:
+                    # LoRASwitchLinear: lora_a is (E, r, in), lora_b is (E, out, r).
+                    tail = (
+                        weight[:, export_rank:, :]
+                        if leaf == "lora_a"
+                        else weight[:, :, export_rank:]
+                    )
+                    if float(cast(float, mx.max(mx.abs(tail)).item())) > 0.0:
+                        raise RuntimeError(
+                            f"Cannot trim {name} to rank {export_rank}: non-zero tail found."
+                        )
+                    weight = (
+                        weight[:, :export_rank, :]
+                        if leaf == "lora_a"
+                        else weight[:, :, :export_rank]
+                    )
+            weights[name] = weight
         if not weights:
             raise RuntimeError("No LoRA factors found; call apply_lora() first.")
 
         mx.save_safetensors(
             str(target / "adapters.safetensors"),
-            cast(dict[str, mx.array], dict(weights)),
+            weights,
         )
         (target / "adapter_config.json").write_text(json.dumps(config, indent=2) + "\n")
 

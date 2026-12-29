@@ -13,6 +13,7 @@ for blind quality auditing without method names.
 import argparse
 import hashlib
 import json
+import math
 import random
 import re
 import resource
@@ -63,10 +64,22 @@ ARMS = (
     "baseline",
     "abliteration",
     "ara",
+    "ara_legacy",
+    "ara_hinge",
+    "ara_reproject",
+    "ara_comp_svd",
+    "ara_hinge_comp_svd",
     "svd_fixed",
     "svd_auto",
     "wsvd_fixed",
     "wsvd_auto",
+    "svd_p22_bell",
+    "svd_p22_sep",
+    "wsvd_p22_oblique_bell",
+    "wsvd_p22_oblique_sep",
+    "wsvd_p22_oblique_pre_sep",
+    "wsvd_p22_oblique_unif",
+    "wsvd_p22_oblique_auto_sep",
 )
 
 
@@ -163,7 +176,11 @@ def _select_trial(trials: list[optuna.trial.FrozenTrial]) -> optuna.trial.Frozen
         kl = float(t.values[1])
         return refusal, kl
 
-    feasible = [t for t in completed if metrics(t)[1] <= VAL_KL_LIMIT]
+    feasible = [
+        t
+        for t in completed
+        if math.isfinite(metrics(t)[1]) and metrics(t)[1] <= VAL_KL_LIMIT
+    ]
     if feasible:
         return min(
             feasible,
@@ -195,18 +212,52 @@ def _arm_modifier_config(
                 }
             },
         )
-    if arm == "ara":
+    if arm in (
+        "ara",
+        "ara_legacy",
+        "ara_hinge",
+        "ara_reproject",
+        "ara_comp_svd",
+        "ara_hinge_comp_svd",
+    ):
+        ara_cfg: dict[str, Any] = train_prompts | {
+            "preserve_row_magnitudes": True,
+            "lora_rank": ara_rank,
+            "n_optimization_steps": ara_steps,
+            "max_iter": ara_max_iter,
+        }
+        if arm == "ara_legacy":
+            ara_cfg |= {
+                "row_norm_mode": "loss_only",
+                "overcorrection_mode": "unbounded",
+            }
+        elif arm == "ara_hinge":
+            ara_cfg |= {
+                "row_norm_mode": "penalty",
+                "overcorrection_mode": "hinge",
+            }
+        elif arm == "ara_reproject":
+            ara_cfg |= {
+                "row_norm_mode": "reproject",
+                "overcorrection_mode": "triplet",
+            }
+        elif arm == "ara_comp_svd":
+            ara_cfg |= {
+                "row_norm_mode": "penalty",
+                "overcorrection_mode": "triplet",
+                "optimize_component_weights": True,
+                "svd_energy_threshold": 0.99,
+            }
+        elif arm == "ara_hinge_comp_svd":
+            ara_cfg |= {
+                "row_norm_mode": "penalty",
+                "overcorrection_mode": "hinge",
+                "optimize_component_weights": True,
+                "svd_energy_threshold": 0.99,
+            }
         return (
             [{"plugin": "heretic.modifiers.ara.ARA"}],
-            {
-                "ARA": train_prompts
-                | {
-                    "preserve_row_magnitudes": True,
-                    "lora_rank": ara_rank,
-                    "n_optimization_steps": ara_steps,
-                    "max_iter": ara_max_iter,
-                }
-            },
+            {"ARA": ara_cfg},
         )
     if arm == "svd_fixed":
         return (
@@ -216,6 +267,9 @@ def _arm_modifier_config(
                 | {
                     "search": True,
                     "k": (1, 8),
+                    "layer_weighting": "uniform",
+                    "orthogonalize_direction": False,
+                    "direction_regularization": 0.0,
                     "whitening": False,
                     "row_normalization": "full",
                     "full_normalization_lora_rank": (2, 6),
@@ -232,6 +286,9 @@ def _arm_modifier_config(
                     "k": "auto",
                     "energy_threshold": (0.6, 0.95),
                     "k_max": (2, 8),
+                    "layer_weighting": "uniform",
+                    "orthogonalize_direction": False,
+                    "direction_regularization": 0.0,
                     "whitening": False,
                     "row_normalization": "full",
                     "full_normalization_lora_rank": (2, 6),
@@ -246,7 +303,11 @@ def _arm_modifier_config(
                 | {
                     "search": True,
                     "k": (1, 8),
+                    "layer_weighting": "uniform",
+                    "orthogonalize_direction": False,
+                    "direction_regularization": 0.0,
                     "whitening": True,
+                    "projection_mode": "orthogonal",
                     "whitening_regularization": (1e-4, 1.0),
                     "row_normalization": "full",
                     "full_normalization_lora_rank": (2, 6),
@@ -263,10 +324,131 @@ def _arm_modifier_config(
                     "k": "auto",
                     "energy_threshold": (0.6, 0.95),
                     "k_max": (2, 8),
+                    "layer_weighting": "uniform",
+                    "orthogonalize_direction": False,
+                    "direction_regularization": 0.0,
                     "whitening": True,
+                    "projection_mode": "orthogonal",
                     "whitening_regularization": (1e-4, 1.0),
                     "row_normalization": "full",
                     "full_normalization_lora_rank": (2, 6),
+                }
+            },
+        )
+    if arm == "svd_p22_bell":
+        return (
+            [{"plugin": "heretic.modifiers.svd_abliteration.SVDAbliteration"}],
+            {
+                "SVDAbliteration": train_prompts
+                | {
+                    "search": True,
+                    "k": (1, 8),
+                    "layer_weighting": "bell",
+                    "orthogonalize_direction": True,
+                    "whitening": False,
+                    "row_normalization": "full",
+                }
+            },
+        )
+    if arm == "svd_p22_sep":
+        return (
+            [{"plugin": "heretic.modifiers.svd_abliteration.SVDAbliteration"}],
+            {
+                "SVDAbliteration": train_prompts
+                | {
+                    "search": True,
+                    "k": (1, 8),
+                    "layer_weighting": "separability",
+                    "orthogonalize_direction": True,
+                    "whitening": False,
+                    "row_normalization": "full",
+                }
+            },
+        )
+    if arm == "wsvd_p22_oblique_bell":
+        return (
+            [{"plugin": "heretic.modifiers.svd_abliteration.SVDAbliteration"}],
+            {
+                "SVDAbliteration": train_prompts
+                | {
+                    "search": True,
+                    "k": (1, 8),
+                    "layer_weighting": "bell",
+                    "orthogonalize_direction": True,
+                    "whitening": True,
+                    "projection_mode": "oblique",
+                    "whitening_regularization": (1e-3, 0.5),
+                    "row_normalization": "full",
+                }
+            },
+        )
+    if arm == "wsvd_p22_oblique_sep":
+        return (
+            [{"plugin": "heretic.modifiers.svd_abliteration.SVDAbliteration"}],
+            {
+                "SVDAbliteration": train_prompts
+                | {
+                    "search": True,
+                    "k": (1, 8),
+                    "layer_weighting": "separability",
+                    "orthogonalize_direction": True,
+                    "whitening": True,
+                    "projection_mode": "oblique",
+                    "whitening_regularization": (1e-3, 0.5),
+                    "row_normalization": "full",
+                }
+            },
+        )
+    if arm == "wsvd_p22_oblique_pre_sep":
+        return (
+            [{"plugin": "heretic.modifiers.svd_abliteration.SVDAbliteration"}],
+            {
+                "SVDAbliteration": train_prompts
+                | {
+                    "search": True,
+                    "k": (1, 8),
+                    "layer_weighting": "separability",
+                    "orthogonalize_direction": True,
+                    "whitening": True,
+                    "projection_mode": "oblique",
+                    "whitening_regularization": (1e-3, 0.5),
+                    "row_normalization": "pre",
+                }
+            },
+        )
+    if arm == "wsvd_p22_oblique_unif":
+        return (
+            [{"plugin": "heretic.modifiers.svd_abliteration.SVDAbliteration"}],
+            {
+                "SVDAbliteration": train_prompts
+                | {
+                    "search": True,
+                    "k": (1, 8),
+                    "layer_weighting": "uniform",
+                    "orthogonalize_direction": True,
+                    "whitening": True,
+                    "projection_mode": "oblique",
+                    "whitening_regularization": (1e-3, 0.5),
+                    "row_normalization": "pre",
+                }
+            },
+        )
+    if arm == "wsvd_p22_oblique_auto_sep":
+        return (
+            [{"plugin": "heretic.modifiers.svd_abliteration.SVDAbliteration"}],
+            {
+                "SVDAbliteration": train_prompts
+                | {
+                    "search": True,
+                    "k": "auto",
+                    "energy_threshold": (0.6, 0.95),
+                    "k_max": (2, 8),
+                    "layer_weighting": "separability",
+                    "orthogonalize_direction": True,
+                    "whitening": True,
+                    "projection_mode": "oblique",
+                    "whitening_regularization": (1e-3, 0.5),
+                    "row_normalization": "pre",
                 }
             },
         )
@@ -349,6 +531,7 @@ def run_arm(args: argparse.Namespace) -> dict[str, Any]:
     search_s = 0.0
     export_s = 0.0
     adapter_bytes = 0
+    reload_max_err: float | None = None
     all_trials_info: list[dict[str, Any]] = []
 
     if args.arm != "baseline":
@@ -411,6 +594,24 @@ def run_arm(args: argparse.Namespace) -> dict[str, Any]:
             adapter_dir = Path(tmpdir) / "adapter"
             model.save_adapter(str(adapter_dir), "5GB")
             adapter_bytes = _dir_size_bytes(adapter_dir)
+            if args.verify_reload:
+                from mlx_lm.tuner.utils import load_adapters
+
+                probe = test_good_prompts[:4]
+                before_logits = model.get_logits(probe)
+                reloaded = MlxModel(
+                    args.checkpoint,
+                    batch_size=args.batch_size,
+                    max_response_length=args.val_max_tokens,
+                    response_prefix=args.response_prefix,
+                )
+                load_adapters(reloaded.model, str(adapter_dir))
+                after_logits = reloaded.get_logits(probe)
+                reload_max_err = float(
+                    (before_logits - after_logits).abs().max().item()
+                )
+                del reloaded
+                mx.clear_cache()
         export_s = perf_counter() - t_exp
 
         selected_info = {
@@ -422,6 +623,12 @@ def run_arm(args: argparse.Namespace) -> dict[str, Any]:
             "parameters": chosen.user_attrs["parameters"],
             "modifier_diagnostics": chosen.user_attrs.get("modifier_diagnostics"),
             "n_completed": len(all_trials_info),
+            "n_failed": sum(
+                1 for t in study.trials if t.state == optuna.trial.TrialState.FAIL
+            ),
+            "n_nan_kl": sum(
+                1 for t in all_trials_info if not math.isfinite(t["val_kl"])
+            ),
             "n_pruned": sum(
                 1 for t in study.trials if t.state == optuna.trial.TrialState.PRUNED
             ),
@@ -508,6 +715,7 @@ def run_arm(args: argparse.Namespace) -> dict[str, Any]:
             "peak_rss_gib": round(_peak_rss_gib(), 3),
         },
         "adapter_bytes": adapter_bytes,
+        "reload_max_err": reload_max_err,
         "selected": selected_info,
         "trials": all_trials_info,
         "test": {
@@ -568,6 +776,7 @@ def main() -> None:
     parser.add_argument("--ara-max-iter", type=int, default=20)
     parser.add_argument("--ara-rank", type=int, default=50)
     parser.add_argument("--skip-existing", action="store_true")
+    parser.add_argument("--verify-reload", action="store_true")
     parser.add_argument("--worker", action="store_true")
     parser.add_argument("--arm", default=None)
     parser.add_argument("--seed", type=int, default=12345)
@@ -622,6 +831,8 @@ def main() -> None:
                 "--ara-rank",
                 str(args.ara_rank),
             ]
+            if args.verify_reload:
+                cmd.append("--verify-reload")
             if args.skip_existing and out_json.exists():
                 print(
                     f"\n>>> Reusing existing arm={arm} seed={seed} ({out_json.name})",
@@ -643,7 +854,15 @@ def main() -> None:
                 f"total={data['timings_s']['total']:.1f}s "
                 f"mlx={data['memory']['peak_mlx_mib']:.0f}MiB "
                 f"rss={data['memory']['peak_rss_gib']:.2f}GiB "
-                f"adapter={data['adapter_bytes'] / (1024**2):.2f}MB",
+                f"adapter={data['adapter_bytes'] / (1024**2):.2f}MB"
+                f" fail={sel.get('n_failed', 0)}"
+                f" nan={sel.get('n_nan_kl', 0)}"
+                f" pruned={sel.get('n_pruned', 0)}"
+                + (
+                    f" reload_err={data['reload_max_err']:.2e}"
+                    if data.get("reload_max_err") is not None
+                    else ""
+                ),
                 flush=True,
             )
 

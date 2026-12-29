@@ -459,11 +459,18 @@ def _make_stub_modifier(
     [
         (
             {"search": True},
-            {"start_layer_index", "end_layer_index", "weight", "k"},
+            {
+                "attn.o_proj.max_weight",
+                "attn.o_proj.max_weight_position",
+                "attn.o_proj.min_weight",
+                "attn.o_proj.min_weight_distance",
+                "k",
+            },
         ),
         (
             {
                 "search": True,
+                "layer_weighting": "uniform",
                 "k": "auto",
                 "whitening": True,
                 "row_normalization": "full",
@@ -475,11 +482,46 @@ def _make_stub_modifier(
                 "energy_threshold",
                 "k_max",
                 "whitening_regularization",
-                "full_normalization_lora_rank",
             },
         ),
         (
-            {"search": True, "k": 2, "weight": 0.8, "layer_range": (0, 2)},
+            {
+                "search": True,
+                "layer_weighting": "separability",
+                "k": 1,
+            },
+            {
+                "attn.o_proj.weight",
+                "separability_power",
+            },
+        ),
+        (
+            {
+                "search": True,
+                "layer_weighting": "separability",
+                "k": (1, 3),
+                "separability_threshold": (0.0, 0.4),
+                "direction_regularization": (0.0, 0.15),
+                "row_normalization": "full",
+                "full_normalization_extra_rank": (0, 3),
+            },
+            {
+                "attn.o_proj.weight",
+                "separability_power",
+                "separability_threshold",
+                "k",
+                "direction_regularization",
+                "full_normalization_extra_rank",
+            },
+        ),
+        (
+            {
+                "search": True,
+                "k": 2,
+                "weight": 0.8,
+                "direction_regularization": 0.0,
+                "layer_range": (0, 2),
+            },
             set(),
         ),
         (
@@ -500,7 +542,8 @@ def test_optuna_active_parameter_separation(
         trial = study.ask()
         params = mod.suggest_parameters(ctx, trial)
         assert set(trial.params.keys()) == expected_trial_keys
-        study.tell(trial, params.weight)
+        score = params.weight if params.weight is not None else 0.5
+        study.tell(trial, score)
 
     # Activations must only be extracted once in init, never inside trials.
     assert stub.residual_calls == init_residual_calls

@@ -184,7 +184,16 @@ class Context:
     def get_logits(self, prompts: list[Prompt]) -> Tensor:
         return self._model.get_logits_batched(prompts)
 
-    def get_residuals(self, prompts: list[Prompt]) -> Tensor:
+    def get_residuals(
+        self,
+        prompts: list[Prompt],
+        winsorization_quantile: float = 1.0,
+    ) -> Tensor:
+        if 0 <= winsorization_quantile < 1:
+            return self._model.get_residuals_batched(
+                prompts,
+                winsorization_quantile=winsorization_quantile,
+            )
         return self._model.get_residuals_batched(prompts)
 
     def get_model(self) -> Any:

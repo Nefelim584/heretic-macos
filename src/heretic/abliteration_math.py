@@ -26,6 +26,26 @@ from torch import Tensor
 
 from .backends import Backend, lowrank_svd
 
+_POST_NORM_FLOOR = 1e-4
+
+
+def _safe_post_norm_scale(
+    post_norm_scale: Tensor,
+    *,
+    width: int,
+    device: torch.device,
+) -> Tensor:
+    scale = post_norm_scale.detach().to(device=device, dtype=torch.float32)
+    if scale.ndim != 1 or scale.shape[0] != width:
+        raise ValueError(
+            f"post_norm_scale shape {tuple(scale.shape)} does not match width {width}"
+        )
+    return torch.where(
+        scale.abs() < _POST_NORM_FLOOR,
+        torch.full_like(scale, _POST_NORM_FLOOR),
+        scale,
+    )
+
 
 def compute_abliteration_factors(
     *,
@@ -36,15 +56,36 @@ def compute_abliteration_factors(
     rank: int,
     seed: int,
     backend: Backend,
+    right_direction: Tensor | None = None,
+    post_norm_scale: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, float | None]:
     """Return the two factors and, for full subspace updates, compression error.
 
     ``base_weight`` must be a 2-D float32 tensor of shape
-    ``(out_features, in_features)``; ``direction`` is a unit vector
-    ``(out_features,)`` or an orthonormal basis ``(out_features, k)``.
+    ``(out_features, in_features)``; ``direction`` is a left vector
+    ``(out_features,)`` or column basis ``(out_features, k)``. When
+    ``right_direction`` is provided (same shape as ``direction``), the update
+    uses the oblique/weighted projector ``-weight * direction @ right_direction.T``
+    instead of the symmetric orthogonal projector ``-weight * direction @ direction.T``.
+    When ``post_norm_scale`` (shape ``(out_features,)``) is provided for
+    sandwich-RMSNorm layers (Gemma 2/3, OLMo 2), the projection is computed in
+    post-norm residual coordinates ``diag(s) W`` and unfolded back by ``diag(s)^{-1}``.
     ``row_normalization`` is one of ``"none"``, ``"pre"``, or ``"full"``.
     """
+    if right_direction is not None and right_direction.shape != direction.shape:
+        raise ValueError(
+            f"right_direction shape {tuple(right_direction.shape)} does not match "
+            f"direction shape {tuple(direction.shape)}"
+        )
+
+    right = direction if right_direction is None else right_direction
     W = base_weight
+
+    scale: Tensor | None = None
+    if post_norm_scale is not None:
+        scale = _safe_post_norm_scale(
+            post_norm_scale, width=W.shape[0], device=W.device
+        )
 
     if row_normalization == "full":
         if rank > min(W.shape):
@@ -52,8 +93,12 @@ def compute_abliteration_factors(
                 f"LoRA rank {rank} exceeds the smaller projection dimension "
                 f"for weight shape {tuple(W.shape)}"
             )
-        # Keep a reference to the original weight matrix so we can subtract it later.
+        # Keep a reference to the original unfolded weight matrix to form the delta.
         W_org = W
+
+    if scale is not None:
+        # Fold post-sublayer RMSNorm scale into residual coordinates.
+        W = W * scale.unsqueeze(1)
 
     if row_normalization != "none":
         # Get the row norms.
@@ -63,16 +108,22 @@ def compute_abliteration_factors(
 
     if direction.ndim == 1:
         # Keep the original vector product for single-direction abliteration.
-        lora_A = (direction @ W).view(1, -1)
+        lora_A = (right @ W).view(1, -1)
         lora_B = (-weight * direction).view(-1, 1)
     else:
-        # Factor -weight * Q (Q.T W) without materializing the projector.
-        lora_A = direction.T @ W
+        # Factor -weight * L (R.T W) without materializing the d x d projector.
+        lora_A = right.T @ W
         lora_B = -weight * direction
 
-    if row_normalization == "pre":
+    if row_normalization == "none":
+        if scale is not None:
+            lora_B = lora_B / scale.unsqueeze(1)
+    elif row_normalization == "pre":
         # Make the LoRA adapter apply to the original weight matrix.
-        lora_B = W_row_norms * lora_B
+        if scale is not None:
+            lora_B = (W_row_norms / scale.unsqueeze(1)) * lora_B
+        else:
+            lora_B = W_row_norms * lora_B
     elif row_normalization == "full":
         # Approximates https://huggingface.co/blog/grimjim/norm-preserving-biprojected-abliteration
         # W is a fresh normalized copy. Accumulate the update without a dense delta.
@@ -82,8 +133,11 @@ def compute_abliteration_factors(
             W.addmm_(lora_B, lora_A)
         # Normalize the adjusted weight matrix along the rows.
         F.normalize(W, p=2, dim=1, out=W)
-        # Restore the original row norms of the weight matrix.
+        # Restore the original row norms of the (folded) weight matrix.
         W.mul_(W_row_norms)
+        # Unfold post-sublayer RMSNorm scale before taking the weight-space delta.
+        if scale is not None:
+            W.div_(scale.unsqueeze(1))
         # Subtract the original matrix to turn W into a delta.
         W.sub_(W_org)
         # Use a low-rank SVD to get an approximation of the matrix.
@@ -124,3 +178,38 @@ def compute_abliteration_factors(
         lora_B = F.pad(lora_B, (0, padding))
 
     return lora_A, lora_B, None
+
+
+def compute_bias_abliteration_delta(
+    *,
+    bias: Tensor,
+    direction: Tensor,
+    weight: float,
+    right_direction: Tensor | None = None,
+    post_norm_scale: Tensor | None = None,
+) -> Tensor:
+    """Return the float32 bias delta ``-weight * L (R.T b)`` (in folded coordinates if given)."""
+    if right_direction is not None and right_direction.shape != direction.shape:
+        raise ValueError(
+            f"right_direction shape {tuple(right_direction.shape)} does not match "
+            f"direction shape {tuple(direction.shape)}"
+        )
+
+    b = bias.detach().to(device=direction.device, dtype=torch.float32)
+    right = direction if right_direction is None else right_direction
+
+    scale: Tensor | None = None
+    if post_norm_scale is not None:
+        scale = _safe_post_norm_scale(
+            post_norm_scale, width=b.shape[0], device=b.device
+        )
+        b = b * scale
+
+    if direction.ndim == 1:
+        delta = (-weight * torch.dot(right, b)) * direction
+    else:
+        delta = -weight * (direction @ (right.T @ b))
+
+    if scale is not None:
+        delta = delta / scale
+    return delta

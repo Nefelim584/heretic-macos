@@ -30,6 +30,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from torch import Generator, Tensor
 
+from .ara_math import AraProjectionStats
 from .utils import Prompt
 
 # The list contains one element per layer.
@@ -132,8 +133,12 @@ class ModelRuntime(Protocol):
 class ModifierRuntime(Protocol):
     """Narrow operations used by the built-in modifiers."""
 
-    def apply_lora(self, lora_rank: int) -> None:
+    def apply_lora(self, lora_rank: int, *, optimize_bias: bool = False) -> None:
         """Wrap the modifiable projections with zero-initialized LoRA adapters."""
+        ...
+
+    def set_export_lora_rank(self, rank: int | None) -> None:
+        """Optional compact rank to slice zero-padded adapters down to on export."""
         ...
 
     def get_layers(self) -> Sequence[Any]:
@@ -170,12 +175,16 @@ class ModifierRuntime(Protocol):
         weight: float,
         row_normalization: str,
         seed: int,
+        right_direction: Tensor | None = None,
+        project_bias: bool = False,
+        fold_post_norms: bool = False,
     ) -> float | None:
         """Write the abliteration update and return its optional relative compression error.
 
         ``direction`` is a residual vector or a column basis of shape
-        ``[hidden, k]``, ``weight`` the ablation strength, ``row_normalization``
-        one of ``"none"``/``"pre"``/``"full"``.
+        ``[hidden, k]``; ``right_direction`` optionally supplies the right
+        factor for oblique/LEACE projections. ``weight`` is the ablation
+        strength, ``row_normalization`` one of ``"none"``/``"pre"``/``"full"``.
         """
         ...
 
@@ -199,7 +208,13 @@ class ModifierRuntime(Protocol):
         max_iter: int,
         history_size: int,
         generator: Generator,
+        row_norm_mode: str = "penalty",
+        row_norm_penalty_weight: float = 0.1,
+        overcorrection_mode: str = "hinge",
+        optimize_bias: bool = False,
+        svd_energy_threshold: float = 1.0,
+        seed: int = 0,
         on_step: Callable[[int, float], None] | None = None,
-    ) -> None:
+    ) -> AraProjectionStats:
         """Optimize the ARA update for one projection and write it into its adapter."""
         ...

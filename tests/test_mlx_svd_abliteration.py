@@ -61,6 +61,7 @@ def config(
         "bad_prompts": {"dataset": str(tmp / "bad.txt")},
         "k": "auto" if auto else 2,
         "weight": 0.7,
+        "orthogonalize_direction": False,
         "whitening": whitening,
         "row_normalization": mode,
     }
@@ -69,6 +70,7 @@ def config(
         svd_cfg["k_max"] = 3
     if whitening:
         svd_cfg["whitening_regularization"] = 0.05
+        svd_cfg["projection_mode"] = "orthogonal"
     if mode == "full":
         svd_cfg["full_normalization_lora_rank"] = 4
     if overrides:

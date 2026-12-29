@@ -15,7 +15,7 @@
 #   * Pass a pre-converted 4-bit MLX checkpoint (for example an mlx-community
 #     4-bit repo, or convert explicitly with mlx-lm):
 #       mlx_lm.convert --hf-path <repo> --mlx-path <local_dir> -q --q-bits 4 --q-group-size 64
-#   * See docs/mlx.md for model, plugin, and export format constraints.
+#   * See REFERENCE.md for model, plugin, and export format constraints.
 
 runtime = "mlx"
 
@@ -33,4 +33,4 @@ offload_outputs_to_cpu = true
 # Supported built-in scorers: KLDivergence, KeywordRate, ResponseLength,
 # BERTClassifier. BenchmarkScore (lm-eval) requires runtime = "torch".
 # Supported built-in modifiers: ARA, Abliteration, SVDAbliteration (dense text).
-# For fixed-rank SVD, see the one-trial configuration in README.md.
+# For SVD configuration options, see REFERENCE.md.

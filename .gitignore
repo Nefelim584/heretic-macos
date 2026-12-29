@@ -38,6 +38,21 @@ models*/
 pipeline.json
 research-results/
 
+# Test coverage artifacts
+.coverage
+.coverage.*
+htmlcov/
+
+# Tool / agent sessions and accidental shell redirect files
+.omp/
+.shapeforge_sessions/
+=1.24
+
+# Non-code folders kept out of the repository
+/assets/
+/docs/
+/examples/
+
 # Local working plans (kept out of the repository)
 /todo.md
 /backlog.md
